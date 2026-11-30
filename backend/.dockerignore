@@ -2,3 +2,5 @@ target
 .env
 .env.*
 !.env.example
+# 容器内使用镜像自带的 Linux stable 工具链，避免被本地 Windows GNU 工具链配置干扰
+rust-toolchain.toml
