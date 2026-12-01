@@ -6,12 +6,14 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
     { path: '/', redirect: '/situation' },
-    {
-      path: '/login',
-      name: 'login',
-      component: () => import('@/views/LoginView.vue'),
-      meta: { public: true }
-    },
+    // 测试阶段跳过登录页：以下登录路由已注释，恢复登录时取消注释即可。
+    // {
+    //   path: '/login',
+    //   name: 'login',
+    //   component: () => import('@/views/LoginView.vue'),
+    //   meta: { public: true }
+    // },
+    { path: '/login', redirect: '/situation' },
     {
       path: '/situation',
       name: 'situation',
@@ -20,20 +22,10 @@ const router = createRouter({
   ]
 })
 
-router.beforeEach(async (to) => {
+router.beforeEach(async () => {
   const auth = useAuthStore()
-
-  if (to.meta.public) {
-    return auth.isAuthenticated ? { name: 'situation' } : true
-  }
-  if (!auth.isAuthenticated) {
-    return { name: 'login', query: { redirect: to.fullPath } }
-  }
-  if (!auth.user) {
-    await auth.loadUser()
-    if (!auth.isAuthenticated) {
-      return { name: 'login', query: { redirect: to.fullPath } }
-    }
+  if (!auth.isAuthenticated || !auth.user) {
+    await auth.ensureSession()
   }
   return true
 })

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Aim,
@@ -57,7 +56,6 @@ interface Selection {
   id: string
 }
 
-const router = useRouter()
 const auth = useAuthStore()
 const store = useScenarioStore()
 const { t } = useI18n()
@@ -1097,13 +1095,7 @@ onBeforeUnmount(() => {
   stopPlayback()
 })
 
-async function onLogout() {
-  auth.logout()
-  await router.replace({ name: 'login' })
-}
-
 /* ------------------------------ 工具函数 ------------------------------ */
-
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
@@ -1138,7 +1130,7 @@ function formatDuration(seconds: number) {
       <span class="spacer" />
       <LangSwitch />
       <span class="user">{{ auth.user?.username ?? t('unknownUser') }}</span>
-      <el-button link type="primary" @click="onLogout">{{ t('logout') }}</el-button>
+      <!-- 测试阶段跳过登录页，退出登录入口暂时隐藏 -->
     </header>
 
     <main class="workspace">
