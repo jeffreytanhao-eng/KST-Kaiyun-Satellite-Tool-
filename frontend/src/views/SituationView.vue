@@ -49,6 +49,7 @@ import {
   type LinkBudgetReport,
   type RadarReport
 } from '@/api/jobs'
+import { formatBeijingDateTime } from '@/utils/time'
 
 type ObjectType = 'satellite' | 'station' | 'sensor'
 interface Selection {
@@ -102,6 +103,19 @@ async function selectScenario(id: string) {
     ElMessage.error(errorText(error))
   }
 }
+
+/** 场景下拉选项：同名场景追加短 id 后缀，避免出现无法区分的重复项。 */
+const scenarioOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const item of store.scenarios) {
+    counts.set(item.name, (counts.get(item.name) ?? 0) + 1)
+  }
+  return store.scenarios.map((item) => ({
+    id: item.id,
+    label:
+      (counts.get(item.name) ?? 0) > 1 ? `${item.name} · ${item.id.slice(0, 6)}` : item.name
+  }))
+})
 
 /* ------------------------------ 场景管理 ------------------------------ */
 
@@ -757,13 +771,158 @@ const playbackDuration = computed(() => {
   return Math.max((end - start) / 1000, 1)
 })
 
-const currentUtc = computed(() => {
+const currentClock = computed(() => {
   if (!playback.value) return '—'
   const milliseconds = new Date(playback.value.start).getTime() + playhead.value * 1000
-  return formatUtc(milliseconds)
+  return `${formatBeijingDateTime(milliseconds)}（UTC+08:00）`
 })
 
+/* ------------------------------ 主视图切换 ------------------------------ */
+
+type ViewMode = '3d' | 'table' | 'track'
+
+const viewMode = ref<ViewMode>('3d')
+const tableSatelliteId = ref('')
+const groundTracks = computed(() => playback.value?.satellites ?? [])
+const activeTrack = computed(() => {
+  const tracks = groundTracks.value
+  return (
+    tracks.find((track) => track.satellite_id === tableSatelliteId.value) ?? tracks[0] ?? null
+  )
+})
+
+watch(
+  () => playback.value?.satellites,
+  (tracks) => {
+    if (!tracks || tracks.length === 0) {
+      tableSatelliteId.value = ''
+      return
+    }
+    if (!tracks.some((track) => track.satellite_id === tableSatelliteId.value)) {
+      tableSatelliteId.value = tracks[0].satellite_id
+    }
+  }
+)
+
+const frameLabel = computed(() => playback.value?.reference_frame ?? '—')
+const timeNote = computed(() => playback.value?.time_context?.note ?? '')
+const eopFallback = computed(() => {
+  const context = playback.value?.time_context
+  return Boolean(context && !context.eop_loaded)
+})
+
+/** 播放头对应的最近采样点。 */
+function nearestSampleIndex(samples: Array<{ t_seconds: number }>, seconds: number) {
+  if (samples.length === 0) return -1
+  let best = 0
+  let bestDistance = Math.abs(samples[0].t_seconds - seconds)
+  for (let index = 1; index < samples.length; index += 1) {
+    const distance = Math.abs(samples[index].t_seconds - seconds)
+    if (distance < bestDistance) {
+      best = index
+      bestDistance = distance
+    }
+  }
+  return best
+}
+
+const activeSample = computed(() => {
+  const track = activeTrack.value
+  if (!track) return null
+  const index = nearestSampleIndex(track.samples, playhead.value)
+  return index >= 0 ? track.samples[index] : null
+})
+
+const tableRowClass = ({ row }: { row: { t_seconds: number } }) => {
+  const step = playback.value?.step_seconds ?? 30
+  return Math.abs(row.t_seconds - playhead.value) <= step / 2 ? 'active-row' : ''
+}
+
+function sampleClock(seconds: number) {
+  if (!playback.value) return '—'
+  return formatBeijingDateTime(new Date(playback.value.start).getTime() + seconds * 1000)
+}
+
+/** 后端为轨迹连续性输出的经度可能超出 ±180°，这里归一化到地图范围。 */
+function wrapLongitude(value: number) {
+  return ((((value + 180) % 360) + 360) % 360) - 180
+}
+
+/**
+ * 等距圆柱投影：经度 [-180,180] → x [0,360]，纬度 [90,-90] → y [0,180]。
+ * 跨越 ±180° 经线时拆成多段，避免连线横穿整张地图。
+ */
+function groundTrackSegments(samples: Array<{ longitude_deg: number; latitude_deg: number }>) {
+  const segments: string[] = []
+  let current: string[] = []
+  let previous: number | null = null
+  for (const sample of samples) {
+    const longitude = wrapLongitude(sample.longitude_deg)
+    if (previous !== null && Math.abs(longitude - previous) > 180) {
+      if (current.length > 1) segments.push(current.join(' '))
+      current = []
+    }
+    current.push(`${(longitude + 180).toFixed(2)},${(90 - sample.latitude_deg).toFixed(2)}`)
+    previous = longitude
+  }
+  if (current.length > 1) segments.push(current.join(' '))
+  return segments
+}
+
+const groundTrackPolylines = computed(() =>
+  groundTracks.value.map((track) => ({
+    satellite_id: track.satellite_id,
+    color: track.color,
+    segments: groundTrackSegments(track.samples),
+  }))
+)
+
+/**
+ * 2D 底图：`public/tiles/earth` 的 TMS 1 级瓦片（4×2）。
+ * TMS 的 y=0 为南半球（SVG y 90..180），y=1 为北半球（SVG y 0..90）；
+ * 经度与等距圆柱轨迹投影共用同一 0..360 / 0..180 坐标系。
+ */
+const baseMapTiles = (() => {
+  const base = import.meta.env.BASE_URL
+  const tiles: Array<{ key: string; href: string; x: number; y: number }> = []
+  for (let x = 0; x < 4; x += 1) {
+    for (const tmsY of [0, 1]) {
+      tiles.push({
+        key: `tile-${x}-${tmsY}`,
+        href: `${base}tiles/earth/1/${x}/${tmsY}.jpg`,
+        x: x * 90,
+        y: tmsY === 1 ? 0 : 90,
+      })
+    }
+  }
+  return tiles
+})()
+
+const groundGridLines = computed(() => {
+  const lines: Array<{ x1: number; y1: number; x2: number; y2: number; major: boolean }> = []
+  for (let longitude = -180; longitude <= 180; longitude += 30) {
+    lines.push({ x1: longitude + 180, y1: 0, x2: longitude + 180, y2: 180, major: longitude === 0 })
+  }
+  for (let latitude = -60; latitude <= 60; latitude += 30) {
+    lines.push({ x1: 0, y1: 90 - latitude, x2: 360, y2: 90 - latitude, major: latitude === 0 })
+  }
+  return lines
+})
+
+const markerPosition = computed(() => {
+  const sample = activeSample.value
+  if (!sample) return null
+  return { x: wrapLongitude(sample.longitude_deg) + 180, y: 90 - sample.latitude_deg }
+})
+
+const coverage = computed(() => store.coverageReport)
+
 watch(playhead, (value) => cesium.setPlayhead(value))
+
+// 主视图在三维与结果视图间切换后，恢复 Cesium 画布尺寸。
+watch(viewMode, (mode) => {
+  if (mode === '3d') cesium.resize()
+})
 
 watch(
   () => store.propagation,
@@ -1100,12 +1259,11 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
-function formatUtc(milliseconds: number) {
-  return `${new Date(milliseconds).toISOString().replace('T', ' ').slice(0, 19)}Z`
-}
-
-function formatUtcString(value: string) {
-  return value.replace('T', ' ').replace(/\.\d+Z$/, 'Z')
+/** Space-Track 的 EPOCH 为 UTC 但不带时区，按 UTC 解析后统一显示为北京时间。 */
+function formatSpaceTrackEpoch(value: string) {
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value)
+  const normalized = hasZone ? value : `${value.replace(' ', 'T')}Z`
+  return formatBeijingDateTime(normalized)
 }
 
 function formatDuration(seconds: number) {
@@ -1123,8 +1281,9 @@ function formatDuration(seconds: number) {
   <div class="shell">
     <header class="header">
       <div class="brand">
-        <img class="brand-logo" :src="logoUrl" alt="Openspace" />
-        <span class="product">{{ t('appSubtitle') }}</span>
+        <img class="brand-logo" :src="logoUrl" alt="OSKT" />
+        <span class="product">{{ t('appTitle') }}</span>
+        <span class="brand-sub">{{ t('brandSubtitle') }}</span>
       </div>
       <span v-if="store.propagationBusy" class="busy">{{ t('propagating') }}</span>
       <span class="spacer" />
@@ -1133,7 +1292,7 @@ function formatDuration(seconds: number) {
       <!-- 测试阶段跳过登录页，退出登录入口暂时隐藏 -->
     </header>
 
-    <main class="workspace">
+    <main class="workbench">
       <aside class="panel panel-left">
         <div class="panel-title">{{ t('scenarioTitle') }}</div>
         <el-select
@@ -1143,9 +1302,9 @@ function formatDuration(seconds: number) {
           :placeholder="t('noScenario')"
         >
           <el-option
-            v-for="item in store.scenarios"
+            v-for="item in scenarioOptions"
             :key="item.id"
-            :label="item.name"
+            :label="item.label"
             :value="item.id"
           />
         </el-select>
@@ -1215,11 +1374,20 @@ function formatDuration(seconds: number) {
         />
       </aside>
 
-      <section class="viewport">
-        <div ref="viewerHost" class="cesium-host" />
-        <div class="viewport-tip">{{ t('viewportTip') }}</div>
-
-        <div class="viewport-actions">
+      <section class="stage">
+        <div class="stage-toolbar">
+          <el-radio-group v-model="viewMode" size="small" class="view-switch">
+            <el-radio-button value="3d">{{ t('view3d') }}</el-radio-button>
+            <el-radio-button value="table">{{ t('viewTable') }}</el-radio-button>
+            <el-radio-button value="track">{{ t('viewGroundTrack') }}</el-radio-button>
+          </el-radio-group>
+          <span class="frame-badge" :title="t('frameNote')">
+            {{ t('referenceFrame') }}：{{ frameLabel }}
+          </span>
+          <span v-if="eopFallback" class="eop-badge" :title="timeNote || t('eopFallbackHint')">
+            {{ t('eopFallback') }}
+          </span>
+          <span class="spacer" />
           <el-button
             size="small"
             :icon="Refresh"
@@ -1230,40 +1398,143 @@ function formatDuration(seconds: number) {
           </el-button>
         </div>
 
-        <div v-if="playback" class="timeline">
-          <el-button
-            circle
-            size="small"
-            :icon="playing ? VideoPause : VideoPlay"
-            @click="togglePlayback"
-          />
-          <span class="clock">{{ currentUtc }}</span>
-          <el-slider
-            v-model="playhead"
-            class="slider"
-            :min="0"
-            :max="playbackDuration"
-            :step="1"
-            :show-tooltip="false"
-          />
-          <span class="duration">{{ formatDuration(playbackDuration) }}</span>
-          <el-select v-model="speed" size="small" class="speed">
-            <el-option label="1×" :value="1" />
-            <el-option label="10×" :value="10" />
-            <el-option label="60×" :value="60" />
-            <el-option label="300×" :value="300" />
-          </el-select>
-        </div>
-        <div v-else-if="scenario" class="timeline-empty">
-          <span>{{ t('noTrack') }}</span>
-          <el-button
-            size="small"
-            :icon="Refresh"
-            :loading="store.propagationBusy"
-            @click="triggerPropagation"
-          >
-            {{ t('propagate') }}
-          </el-button>
+        <div class="stage-body">
+          <!-- 三维视图常驻挂载，切换时仅显示/隐藏，避免重建 Cesium Viewer。 -->
+          <div v-show="viewMode === '3d'" ref="viewerHost" class="cesium-host" />
+          <div v-if="viewMode === '3d'" class="viewport-tip">{{ t('viewportTip') }}</div>
+
+          <div v-if="viewMode === 'table'" class="result-view">
+            <div class="result-head">
+              <span class="result-title">{{ t('resultTableTitle') }}</span>
+              <el-select v-model="tableSatelliteId" size="small" class="sat-select">
+                <el-option
+                  v-for="track in groundTracks"
+                  :key="track.satellite_id"
+                  :label="track.name"
+                  :value="track.satellite_id"
+                />
+              </el-select>
+            </div>
+            <div v-if="activeTrack && activeTrack.samples.length > 0" class="result-table">
+              <el-table
+                :data="activeTrack.samples"
+                size="small"
+                height="100%"
+                class="table"
+                :row-class-name="tableRowClass"
+              >
+                <el-table-column :label="t('sampleTime')" min-width="168">
+                  <template #default="{ row }">
+                    {{ sampleClock(row.t_seconds) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="`${t('longitude')}（°）`" min-width="100">
+                  <template #default="{ row }">
+                    {{ row.longitude_deg.toFixed(3) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="`${t('latitude')}（°）`" min-width="100">
+                  <template #default="{ row }">
+                    {{ row.latitude_deg.toFixed(3) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="`${t('altitude')}（km）`" min-width="110">
+                  <template #default="{ row }">
+                    {{ row.altitude_km.toFixed(2) }}
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+            <el-empty v-else :description="t('noTrack')" :image-size="64" />
+            <div class="result-note">{{ t('frameNote') }}：{{ frameLabel }}</div>
+          </div>
+
+          <div v-if="viewMode === 'track'" class="track-view">
+            <div class="track-canvas-wrap">
+              <svg class="track-canvas" viewBox="0 0 360 180" preserveAspectRatio="xMidYMid meet">
+                <rect x="0" y="0" width="360" height="180" class="track-bg" />
+                <image
+                  v-for="tile in baseMapTiles"
+                  :key="tile.key"
+                  :href="tile.href"
+                  :x="tile.x"
+                  :y="tile.y"
+                  width="90"
+                  height="90"
+                  preserveAspectRatio="none"
+                  class="track-tile"
+                />
+                <!-- 压暗底图，让轨道与标记保持高对比；不改变底图几何。 -->
+                <rect x="0" y="0" width="360" height="180" class="track-dim" />
+                <line
+                  v-for="(line, index) in groundGridLines"
+                  :key="`grid-${index}`"
+                  :x1="line.x1"
+                  :y1="line.y1"
+                  :x2="line.x2"
+                  :y2="line.y2"
+                  :class="line.major ? 'grid-major' : 'grid-line'"
+                />
+                <template v-for="track in groundTrackPolylines" :key="track.satellite_id">
+                  <polyline
+                    v-for="(points, index) in track.segments"
+                    :key="`${track.satellite_id}-${index}`"
+                    :points="points"
+                    :stroke="track.color"
+                    class="track-path"
+                  />
+                </template>
+                <template v-if="markerPosition">
+                  <circle
+                    :cx="markerPosition.x"
+                    :cy="markerPosition.y"
+                    r="6"
+                    class="track-marker-halo"
+                  />
+                  <circle
+                    :cx="markerPosition.x"
+                    :cy="markerPosition.y"
+                    r="2.6"
+                    class="track-marker"
+                  />
+                </template>
+              </svg>
+              <div class="track-legend">
+                <span v-for="track in groundTracks" :key="`legend-${track.satellite_id}`">
+                  <i :style="{ background: track.color }" />{{ track.name }}
+                </span>
+                <span v-if="groundTracks.length === 0" class="empty">{{ t('noTrack') }}</span>
+              </div>
+            </div>
+
+            <div class="track-coverage">
+              <div class="section-title">{{ t('coverageSummary') }}</div>
+              <template v-if="coverage">
+                <div class="stats">
+                  <div class="stat">
+                    <span>{{ t('coverageRatio') }}</span>
+                    <b>{{ (coverage.coverage_ratio * 100).toFixed(1) }}%</b>
+                  </div>
+                  <div class="stat">
+                    <span>{{ t('coveredPoints') }}</span>
+                    <b>{{ coverage.covered_points }} / {{ coverage.total_points }}</b>
+                  </div>
+                  <div class="stat">
+                    <span>{{ t('maxVisible') }}</span>
+                    <b>{{ formatDuration(coverage.max_visible_seconds) }}</b>
+                  </div>
+                </div>
+                <div class="coverage-meta">
+                  <div class="hint-line">{{ t('frameNote') }}：{{ coverage.reference_frame || frameLabel }}</div>
+                  <div class="hint-line">{{ t('viewportTip') }}</div>
+                </div>
+              </template>
+              <div v-else class="coverage-empty">
+                <b>{{ t('noCoverageResult') }}</b>
+                <span>{{ t('coverageEmptyHint') }}</span>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1767,14 +2038,14 @@ function formatDuration(seconds: number) {
                 class="table"
               >
                 <el-table-column prop="index" :label="t('windowIndex')" width="48" />
-                <el-table-column :label="t('windowStart')" min-width="128">
+                <el-table-column :label="t('windowStart')" min-width="150">
                   <template #default="{ row }">
-                    {{ formatUtcString(row.start_utc) }}
+                    {{ formatBeijingDateTime(row.start_utc) }}
                   </template>
                 </el-table-column>
-                <el-table-column :label="t('windowEnd')" min-width="128">
+                <el-table-column :label="t('windowEnd')" min-width="150">
                   <template #default="{ row }">
-                    {{ formatUtcString(row.end_utc) }}
+                    {{ formatBeijingDateTime(row.end_utc) }}
                   </template>
                 </el-table-column>
                 <el-table-column :label="t('windowDuration')" width="86">
@@ -1841,6 +2112,45 @@ function formatDuration(seconds: number) {
           </el-tab-pane>
         </el-tabs>
       </aside>
+
+      <footer class="timeline-bar">
+        <template v-if="playback">
+          <el-button
+            circle
+            size="small"
+            :icon="playing ? VideoPause : VideoPlay"
+            @click="togglePlayback"
+          />
+          <span class="clock">{{ currentClock }}</span>
+          <el-slider
+            v-model="playhead"
+            class="slider"
+            :min="0"
+            :max="playbackDuration"
+            :step="1"
+            :show-tooltip="false"
+          />
+          <span class="duration">{{ formatDuration(playhead) }} / {{ formatDuration(playbackDuration) }}</span>
+          <el-select v-model="speed" size="small" class="speed">
+            <el-option label="1×" :value="1" />
+            <el-option label="10×" :value="10" />
+            <el-option label="60×" :value="60" />
+            <el-option label="300×" :value="300" />
+          </el-select>
+        </template>
+        <div v-else class="timeline-empty">
+          <span>{{ scenario ? t('noTrack') : t('noScenario') }}</span>
+          <el-button
+            size="small"
+            :icon="Refresh"
+            :loading="store.propagationBusy"
+            :disabled="!scenario"
+            @click="triggerPropagation"
+          >
+            {{ t('propagate') }}
+          </el-button>
+        </div>
+      </footer>
     </main>
 
     <el-dialog
@@ -2125,9 +2435,9 @@ function formatDuration(seconds: number) {
           min-width="160"
           show-overflow-tooltip
         />
-        <el-table-column :label="t('spaceTrackEpoch')" min-width="150">
+        <el-table-column :label="t('spaceTrackEpoch')" min-width="170">
           <template #default="{ row }">
-            {{ row.epoch ? formatUtcString(row.epoch) : '—' }}
+            {{ row.epoch ? formatSpaceTrackEpoch(row.epoch) : '—' }}
           </template>
         </el-table-column>
       </el-table>
@@ -2192,6 +2502,18 @@ function formatDuration(seconds: number) {
   white-space: nowrap;
 }
 
+.brand-sub {
+  max-width: 320px;
+  padding-left: 10px;
+  margin-left: 2px;
+  border-left: 1px solid var(--kst-border);
+  font-size: 12px;
+  color: var(--kst-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .busy {
   font-size: 11px;
   color: var(--kst-accent-strong);
@@ -2206,28 +2528,33 @@ function formatDuration(seconds: number) {
   font-size: 13px;
 }
 
-.workspace {
+.workbench {
   flex: 1;
   min-height: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr) 380px;
+  grid-template-rows: minmax(0, 1fr) auto;
 }
 
 .panel {
-  flex: none;
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  min-width: 0;
   padding: 14px;
   background: var(--kst-panel);
   overflow-y: auto;
 }
 
 .panel-left {
-  width: 300px;
+  grid-column: 1;
+  grid-row: 1;
   border-right: 1px solid var(--kst-border);
 }
 
 .panel-right {
-  width: 360px;
+  grid-column: 3;
+  grid-row: 1;
   border-left: 1px solid var(--kst-border);
 }
 
@@ -2263,11 +2590,60 @@ function formatDuration(seconds: number) {
   display: none;
 }
 
-.viewport {
+.stage {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #04060b;
+}
+
+.stage-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  height: 42px;
+  padding: 0 12px;
+  background: var(--kst-panel);
+  border-bottom: 1px solid var(--kst-border);
+  overflow: hidden;
+}
+
+.view-switch {
+  flex: none;
+}
+
+.frame-badge {
+  max-width: 40%;
+  padding: 2px 8px;
+  border: 1px solid var(--kst-border);
+  border-radius: 10px;
+  font-size: 10.5px;
+  color: var(--kst-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eop-badge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid rgba(255, 183, 77, 0.5);
+  border-radius: 10px;
+  font-size: 10.5px;
+  color: #ffb74d;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.stage-body {
   position: relative;
   flex: 1;
+  min-height: 0;
   min-width: 0;
-  background: #04060b;
 }
 
 .cesium-host {
@@ -2278,7 +2654,7 @@ function formatDuration(seconds: number) {
 .viewport-tip {
   position: absolute;
   left: 12px;
-  bottom: 76px;
+  bottom: 14px;
   padding: 4px 8px;
   border: 1px solid var(--kst-border);
   border-radius: 4px;
@@ -2288,28 +2664,214 @@ function formatDuration(seconds: number) {
   pointer-events: none;
 }
 
-.viewport-actions {
+/* ------------------------------ 结果表 / 地面轨迹 ------------------------------ */
+
+.result-view,
+.track-view {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  inset: 0;
   display: flex;
-  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  background: #070b12;
 }
 
-.timeline {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  width: min(760px, calc(100% - 64px));
+.result-view {
+  flex-direction: column;
+}
+
+.result-head {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: none;
   padding: 8px 12px;
+  border-bottom: 1px solid var(--kst-border);
+}
+
+.result-title {
+  font-size: 12px;
+  letter-spacing: 0.05em;
+  color: var(--kst-accent-strong);
+}
+
+.sat-select {
+  width: 220px;
+  margin-left: auto;
+}
+
+.result-table {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 10px 0;
+}
+
+.result-note {
+  flex: none;
+  padding: 6px 12px;
+  border-top: 1px solid var(--kst-border);
+  font-size: 10.5px;
+  color: var(--kst-text-dim);
+}
+
+.track-view {
+  flex-direction: column;
+}
+
+.track-canvas-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 0;
+}
+
+/* 底图、经纬网与轨迹共用同一拉伸投影：铺满中区且保持经纬度对齐。 */
+.track-canvas {
+  flex: 1;
+  display: block;
+  min-height: 0;
+  width: 100%;
   border: 1px solid var(--kst-border);
-  border-radius: 8px;
-  background: rgba(9, 13, 18, 0.9);
-  backdrop-filter: blur(6px);
+  background: #08111d;
+}
+
+.track-bg {
+  fill: #08111d;
+}
+
+.track-tile {
+  opacity: 0.95;
+}
+
+/* 压暗底图（不改变几何），突出轨道层。 */
+.track-dim {
+  fill: #02060c;
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.grid-line {
+  stroke: rgba(79, 195, 247, 0.12);
+  stroke-width: 0.3;
+}
+
+.grid-major {
+  stroke: rgba(79, 195, 247, 0.3);
+  stroke-width: 0.5;
+}
+
+.track-path {
+  fill: none;
+  stroke-width: 1.7;
+  opacity: 1;
+  vector-effect: non-scaling-stroke;
+  /* 深色描边光晕，保证轨道压在地图上仍清晰。 */
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.95));
+}
+
+.track-marker-halo {
+  fill: rgba(255, 255, 255, 0.16);
+  stroke: rgba(255, 255, 255, 0.55);
+  stroke-width: 0.4;
+}
+
+.track-marker {
+  fill: #ffffff;
+  stroke: var(--kst-accent-strong);
+  stroke-width: 0.7;
+}
+
+.track-legend {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 7px 2px;
+  font-size: 11px;
+  color: var(--kst-text-dim);
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+  }
+
+  i {
+    display: inline-block;
+    width: 12px;
+    height: 3px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+}
+
+/* 覆盖摘要固定在地图正下方，横向占满中区宽度。 */
+.track-coverage {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-height: 64px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--kst-border);
+  background: #0a1018;
+
+  .section-title {
+    flex: none;
+    margin: 0;
+  }
+
+  .stats {
+    flex: 1;
+    display: flex;
+    gap: 8px;
+    margin: 0;
+    min-width: 0;
+  }
+
+  .stat {
+    flex: 1;
+    max-width: 220px;
+  }
+}
+
+.coverage-meta {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.coverage-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--kst-text-dim);
+
+  b {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--kst-text);
+  }
+}
+
+/* ------------------------------ 底部时间线 ------------------------------ */
+
+.timeline-bar {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  height: 54px;
+  padding: 0 14px;
+  background: var(--kst-panel);
+  border-top: 1px solid var(--kst-border);
 }
 
 .clock {
@@ -2317,18 +2879,21 @@ function formatDuration(seconds: number) {
   font-size: 11px;
   color: var(--kst-text);
   white-space: nowrap;
-  min-width: 150px;
+  min-width: 232px;
 }
 
 .slider {
   flex: 1;
-  margin: 0 4px;
+  margin: 0 6px;
 }
 
 .duration {
   font-size: 11px;
   color: var(--kst-text-dim);
   white-space: nowrap;
+  min-width: 118px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .speed {
@@ -2337,17 +2902,10 @@ function formatDuration(seconds: number) {
 }
 
 .timeline-empty {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
-  border: 1px solid var(--kst-border);
-  border-radius: 8px;
-  background: rgba(9, 13, 18, 0.9);
+  width: 100%;
   font-size: 11px;
   color: var(--kst-text-dim);
 }
@@ -2563,5 +3121,9 @@ function formatDuration(seconds: number) {
   --el-table-text-color: var(--kst-text);
   --el-table-header-text-color: var(--kst-text-dim);
   font-size: 11px;
+
+  :deep(.el-table__row.active-row) {
+    background: rgba(79, 195, 247, 0.16) !important;
+  }
 }
 </style>

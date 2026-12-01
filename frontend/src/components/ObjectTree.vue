@@ -154,6 +154,21 @@ function isActive(
         </el-button>
       </div>
     </section>
+
+    <!-- 阶段 3、4 的 Access 定义与覆盖定义对象预留分组，当前仅显示专业空态。 -->
+    <section class="group reserved">
+      <header class="group-head">
+        <span class="group-title">{{ t('accessDefinitions') }} · 0</span>
+      </header>
+      <div class="empty">{{ t('noAccessDefinitions') }}</div>
+    </section>
+
+    <section class="group reserved">
+      <header class="group-head">
+        <span class="group-title">{{ t('coverageDefinitions') }} · 0</span>
+      </header>
+      <div class="empty">{{ t('noCoverageDefinitions') }}</div>
+    </section>
   </div>
 </template>
 
@@ -196,6 +211,14 @@ function isActive(
 .empty {
   padding: 10px;
   font-size: 11px;
+  color: var(--kst-text-dim);
+}
+
+.reserved .group-head {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.reserved .group-title {
   color: var(--kst-text-dim);
 }
 

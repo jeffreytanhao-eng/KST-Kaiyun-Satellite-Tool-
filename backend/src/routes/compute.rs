@@ -32,13 +32,22 @@ struct VectorView {
 struct StateResponse {
     epoch: String,
     et_seconds: f64,
-    eci: VectorView,
-    ecef: VectorView,
+    /// J2000 惯性系状态。
+    j2000: VectorView,
+    /// IAU_EARTH 地固系状态（J2000 经 pxform_with_derivative 转换，含帧旋转率）。
+    earth_fixed: VectorView,
+    reference_frames: FrameNames,
     longitude_deg: f64,
     latitude_deg: f64,
     altitude_km: f64,
     /// [经度(度), 纬度(度), 高度(km)]，用于前端绘制轨道。
     orbit_track: Vec<[f64; 3]>,
+}
+
+#[derive(Serialize)]
+struct FrameNames {
+    inertial: &'static str,
+    earth_fixed: &'static str,
 }
 
 async fn compute_state(
@@ -61,10 +70,14 @@ async fn compute_state(
     Ok(Json(StateResponse {
         epoch: state.space.et_to_iso(et),
         et_seconds: et,
-        eci: vector_view(&snapshot),
-        ecef: VectorView {
+        j2000: vector_view(&snapshot),
+        earth_fixed: VectorView {
             position_km: snapshot.ecef.position,
             velocity_km_s: snapshot.ecef.velocity,
+        },
+        reference_frames: FrameNames {
+            inertial: crate::frames::FRAME_J2000,
+            earth_fixed: crate::frames::FRAME_NUMERICAL_EARTH,
         },
         longitude_deg: snapshot.longitude_deg,
         latitude_deg: snapshot.latitude_deg,

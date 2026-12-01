@@ -891,3 +891,175 @@ pub fn interference_csv(report: &InterferenceReport) -> String {
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration as ChronoDuration, TimeZone};
+
+    use crate::constellation::{self, ConstellationRequest};
+    use crate::scenario::{GroundStationObject, ScenarioData};
+
+    fn golden_fsl_db(frequency_hz: f64, range_km: f64) -> f64 {
+        const C: f64 = 299_792_458.0;
+        let range_m = (range_km * 1000.0).max(1.0);
+        // 独立排列：20log10(4πf/c) + 20log10(R)，与生产式 20log10(4πR/λ) 等价，
+        // 但不复用生产函数代码。
+        20.0 * (4.0 * std::f64::consts::PI * frequency_hz / C).log10() + 20.0 * range_m.log10()
+    }
+
+    fn isolated_options(frequency_hz: f64) -> LinkOptions {
+        LinkOptions {
+            frequency_hz,
+            atmosphere_model: "none".to_string(),
+            satellite_antenna_pattern: "omni".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn scenario_under_track() -> (ScenarioData, DateTime<Utc>, DateTime<Utc>) {
+        let request = ConstellationRequest {
+            name: "阶段2链路测试".to_string(),
+            constellation_type: "walker_delta".to_string(),
+            altitude_km: 550.0,
+            inclination_deg: 53.0,
+            total_satellites: 2,
+            planes: 1,
+            phasing: 0,
+            color_by_plane: false,
+            epoch_utc: Some("2026-01-01T00:00:00Z".to_string()),
+            satellites_per_plane: None,
+        };
+        let satellite = constellation::generate(&request)
+            .expect("生成固定历元测试卫星")
+            .satellites
+            .remove(0);
+        let start = Utc
+            .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+            .single()
+            .expect("构造固定起始时刻");
+        let end = start + ChronoDuration::seconds(1200);
+        let states = sample_states(&satellite, start, end, 10.0).expect("采样测试轨道");
+        let geodetic = states
+            .iter()
+            .find(|(t, _, _, _)| (*t - 600.0).abs() < 1e-9)
+            .expect("存在 t=600 s 采样")
+            .3;
+        let station = GroundStationObject {
+            id: "gs-under-track".to_string(),
+            name: "星下点测试站".to_string(),
+            enabled: true,
+            color: String::new(),
+            // geodetic = [经度(度), 纬度(度), 高度(km)]
+            latitude_deg: geodetic[1],
+            longitude_deg: geodetic[0],
+            altitude_km: 0.0,
+            min_elevation_deg: 5.0,
+        };
+        let data = ScenarioData {
+            satellites: vec![satellite],
+            ground_stations: vec![station],
+            sensors: Vec::new(),
+            constellations: Vec::new(),
+        };
+        (data, start, end)
+    }
+
+    #[test]
+    fn free_space_loss_matches_independent_golden_values() {
+        // 覆盖两组频率 × 两组以上距离；100 km 一组用于防止漏乘 1000 的单位错误。
+        let cases = [
+            (2.2e9, 1000.0),
+            (2.2e9, 100.0),
+            (1.0e9, 2000.0),
+            (12.0e9, 500.0),
+        ];
+        for (frequency_hz, range_km) in cases {
+            let sample = evaluate_sample(&isolated_options(frequency_hz), 0.0, 90.0, range_km, 0.0);
+            let expected = golden_fsl_db(frequency_hz, range_km);
+            let delta = (sample.free_space_loss_db - expected).abs();
+            assert!(
+                delta <= 1e-6,
+                "f={frequency_hz} Hz、R={range_km} km 的 FSL 黄金值应为 {expected:.9} dB，\
+                 实际 {:.9} dB，偏差 {delta} dB 超过 1e-6 dB",
+                sample.free_space_loss_db
+            );
+        }
+    }
+
+    #[test]
+    fn free_space_loss_is_isolated_from_atmosphere_and_pattern() {
+        let options = isolated_options(2.2e9);
+        // 仰角与离轴角变化不应影响 FSL 字段。
+        let high_elevation = evaluate_sample(&options, 0.0, 90.0, 1000.0, 0.0);
+        let low_elevation = evaluate_sample(&options, 0.0, 5.0, 1000.0, 60.0);
+        assert!(
+            (high_elevation.free_space_loss_db - low_elevation.free_space_loss_db).abs() <= 1e-12,
+            "FSL 不应随仰角/离轴角变化：{:.12} dB vs {:.12} dB",
+            high_elevation.free_space_loss_db,
+            low_elevation.free_space_loss_db
+        );
+        assert_eq!(
+            high_elevation.atmospheric_loss_db, 0.0,
+            "atmosphere_model=none 时大气衰减应为 0 dB"
+        );
+        assert_eq!(
+            high_elevation.pattern_gain_db, 0.0,
+            "全向天线方向图增益应为 0 dB"
+        );
+    }
+
+    #[test]
+    fn report_mean_free_space_loss_matches_sample_mean() {
+        let (data, start, end) = scenario_under_track();
+        let satellite_id = data.satellites[0].id.clone();
+        let station_id = data.ground_stations[0].id.clone();
+        let report = compute_link_budget(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            30.0,
+            &isolated_options(2.2e9),
+        )
+        .expect("计算链路预算");
+
+        assert!(
+            !report.windows.is_empty(),
+            "1200 s 窗口内应至少有一个链路窗口"
+        );
+        let samples: Vec<&LinkSample> = report
+            .windows
+            .iter()
+            .flat_map(|window| window.samples.iter())
+            .collect();
+        assert!(!samples.is_empty(), "链路窗口内应包含采样点");
+
+        let mean = samples
+            .iter()
+            .map(|sample| sample.free_space_loss_db)
+            .sum::<f64>()
+            / samples.len() as f64;
+        let delta = (report.mean_free_space_loss_db - mean).abs();
+        assert!(
+            delta <= 1e-9,
+            "报告窗口均值 {:.12} dB 与逐点算术平均 {:.12} dB 偏差 {delta} dB 超过 1e-9 dB",
+            report.mean_free_space_loss_db,
+            mean
+        );
+
+        // 生产路径输出的逐点 FSL 仍应等于独立黄金值。
+        for sample in &samples {
+            let expected = golden_fsl_db(2.2e9, sample.range_km);
+            let sample_delta = (sample.free_space_loss_db - expected).abs();
+            assert!(
+                sample_delta <= 1e-6,
+                "t={} s、R={} km 的 FSL 应为 {expected:.9} dB，实际 {:.9} dB，偏差 {sample_delta} dB",
+                sample.t_seconds,
+                sample.range_km,
+                sample.free_space_loss_db
+            );
+        }
+    }
+}

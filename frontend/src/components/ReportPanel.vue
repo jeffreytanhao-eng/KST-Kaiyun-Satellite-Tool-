@@ -7,6 +7,7 @@ import { polishReport } from '@/api/ai'
 import { downloadJobReport, type ReportRequest } from '@/api/jobs'
 import { useScenarioStore } from '@/stores/scenario'
 import { useI18n } from '@/i18n'
+import { formatBeijingDateTime } from '@/utils/time'
 
 const store = useScenarioStore()
 const { t, locale } = useI18n()
@@ -116,9 +117,7 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
-function formatUtcString(value: string) {
-  return value.replace('T', ' ').replace(/\.\d+Z$/, 'Z')
-}
+
 </script>
 
 <template>
@@ -181,7 +180,9 @@ function formatUtcString(value: string) {
 
   <template v-if="report">
     <div class="section-title">{{ t('reportStats') }}</div>
-    <div class="report-meta">{{ report.title }} · {{ formatUtcString(report.generated_at) }}</div>
+    <div class="report-meta">
+      {{ report.title }} · {{ formatBeijingDateTime(report.generated_at) }}（UTC+08:00）
+    </div>
     <div class="stats">
       <div class="stat">
         <span>{{ t('reportSatellites') }}</span>

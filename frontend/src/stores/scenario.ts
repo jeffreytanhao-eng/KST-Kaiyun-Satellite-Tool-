@@ -131,7 +131,14 @@ export const useScenarioStore = defineStore('scenario', () => {
   }
 
   async function loadList() {
-    scenarios.value = await listScenarios()
+    const list = await listScenarios()
+    // 后端不应返回重复 id；此处兜底去重，避免下拉出现无法区分的重复项。
+    const seen = new Set<string>()
+    scenarios.value = list.filter((item) => {
+      if (seen.has(item.id)) return false
+      seen.add(item.id)
+      return true
+    })
   }
 
   async function select(id: string) {

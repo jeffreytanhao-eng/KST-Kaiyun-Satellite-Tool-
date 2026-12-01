@@ -6,6 +6,7 @@ mod constellation;
 mod db;
 mod environment;
 mod error;
+mod frames;
 mod link;
 mod numerical;
 mod orbit;
@@ -19,6 +20,10 @@ mod sensor;
 mod space;
 mod spaceenv;
 mod state;
+mod time;
+
+#[cfg(test)]
+mod verification;
 
 use std::net::SocketAddr;
 
@@ -37,6 +42,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = config::Config::from_env().map_err(std::io::Error::other)?;
+    time::init(&config).map_err(std::io::Error::other)?;
+    let time_metadata = time::shared().metadata();
+    if time_metadata.eop_loaded {
+        tracing::info!(source = ?time_metadata.eop_source, "已加载 EOP，UT1 由 IERS 数据插值");
+    } else {
+        tracing::warn!("未加载 EOP，按 UTC≈UT1 运行（见 doc/KST_时间与参考系说明.md）");
+    }
 
     let pool = db::connect(&config.database_url).await?;
     db::migrate(&pool).await?;

@@ -15,6 +15,7 @@ import {
 } from '@/api/collaboration'
 import { useScenarioStore } from '@/stores/scenario'
 import { useI18n } from '@/i18n'
+import { formatBeijingDateTime } from '@/utils/time'
 
 const props = defineProps<{ active?: boolean }>()
 
@@ -210,7 +211,7 @@ watch(scenarioId, () => {
       <div v-for="comment in comments" :key="comment.id" class="comment-item">
         <div class="comment-head">
           <span class="comment-author">{{ comment.username || t('commentUnknown') }}</span>
-          <span class="comment-time">{{ new Date(comment.created_at).toLocaleString() }}</span>
+          <span class="comment-time">{{ formatBeijingDateTime(comment.created_at) }}</span>
         </div>
         <div class="comment-body">{{ comment.body }}</div>
       </div>

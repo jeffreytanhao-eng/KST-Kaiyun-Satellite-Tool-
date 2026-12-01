@@ -37,6 +37,9 @@ pub struct SatelliteTrack {
     pub satellite_id: String,
     pub name: String,
     pub color: String,
+    /// 该轨迹所在的地球固连系名称（SGP4 为 PEF，数值积分为 IAU_EARTH）。
+    #[serde(default)]
+    pub reference_frame: String,
     pub samples: Vec<TrackSample>,
 }
 
@@ -89,6 +92,11 @@ pub struct PropagationReport {
     pub start: String,
     pub end: String,
     pub step_seconds: f64,
+    /// 报告默认参考系；逐星轨迹仍以 `reference_frame` 为准。
+    #[serde(default)]
+    pub reference_frame: String,
+    #[serde(default)]
+    pub time_context: Option<crate::time::TimeMetadata>,
     pub satellites: Vec<SatelliteTrack>,
     #[serde(default)]
     pub sensor_tracks: Vec<SensorTrack>,
@@ -133,6 +141,11 @@ pub struct AccessReport {
     pub sensor_id: Option<String>,
     #[serde(default)]
     pub sensor_name: Option<String>,
+    /// 卫星位置所在的地球固连系名称。
+    #[serde(default)]
+    pub reference_frame: String,
+    #[serde(default)]
+    pub time_context: Option<crate::time::TimeMetadata>,
     pub windows: Vec<AccessWindow>,
 }
 
@@ -187,6 +200,11 @@ pub struct CoverageReport {
     pub total_visible_seconds: f64,
     #[serde(default)]
     pub satellite_stats: Vec<CoverageSatelliteStat>,
+    /// 覆盖点位置所在的地球固连系名称。
+    #[serde(default)]
+    pub reference_frame: String,
+    #[serde(default)]
+    pub time_context: Option<crate::time::TimeMetadata>,
     pub points: Vec<CoveragePoint>,
 }
 
@@ -231,51 +249,52 @@ pub(crate) fn prepare(satellite: &SatelliteObject) -> Result<(Elements, Constant
         line2.as_bytes(),
     )
     .map_err(|err| format!("卫星 {} 的 TLE 解析失败：{err}", satellite.name))?;
-    let constants = Constants::from_elements(&elements)
+    // 生产路径与 SGP4-VER 对照统一使用 AFSPC 兼容模式；两者仅对 Lyddane
+    // 深空轨道有差异，统一后验证结果可代表生产行为。
+    let constants = Constants::from_elements_afspc_compatibility_mode(&elements)
         .map_err(|err| format!("卫星 {} 的 SGP4 初始化失败：{err}", satellite.name))?;
     Ok((elements, constants))
 }
 
-/// 格林尼治平恒星时（IAU 1982 表达式，弧度）。
+/// 格林尼治平恒星时（弧度，基于 UT1，统一由时间上下文给出）。
 pub(crate) fn gmst_radians(time: DateTime<Utc>) -> f64 {
-    let days = time.timestamp_millis() as f64 / 86_400_000.0 - 10_957.5;
-    let centuries = days / 36_525.0;
-    let degrees = 280.460_618_37
-        + 360.985_647_366_29 * days
-        + 0.000_387_933 * centuries * centuries
-        - centuries * centuries * centuries / 38_710_000.0;
-    degrees.rem_euclid(360.0).to_radians()
+    crate::time::shared().gmst_radians(time)
 }
 
-/// TEME → 地固系（仅旋转，用于位置与仰角计算）。
-fn teme_to_ecef(position: [f64; 3], gmst: f64) -> [f64; 3] {
-    let (sin, cos) = gmst.sin_cos();
-    [
-        cos * position[0] + sin * position[1],
-        -sin * position[0] + cos * position[1],
-        position[2],
-    ]
+/// 传播单个时刻并返回 TEME 位置与速度（km、km/s）。SGP4 的原始输出。
+pub(crate) fn propagate_teme(
+    elements: &Elements,
+    constants: &Constants,
+    time: DateTime<Utc>,
+) -> Result<([f64; 3], [f64; 3]), String> {
+    let minutes_since_epoch = crate::time::TimeContext::minutes_since_epoch(elements.datetime, time);
+    let prediction = constants
+        .propagate_afspc_compatibility_mode(minutes_since_epoch)
+        .map_err(|err| format!("SGP4 传播失败：{err}"))?;
+    Ok((prediction.position, prediction.velocity))
 }
 
-/// 传播单个时刻并返回地固系位置与速度（km、km/s，速度未扣除地球自转）。
+/// 传播单个时刻并返回地固系位置与速度（km、km/s）。
+///
+/// 路径为 `TEME →（GMST82，基于 UT1）→ PEF`，速度已扣除地球自转；
+/// 若已加载 EOP 极移，则再旋转到 ITRF 方向。
 pub(crate) fn propagate_state(
     elements: &Elements,
     constants: &Constants,
     time: DateTime<Utc>,
 ) -> Result<([f64; 3], [f64; 3]), String> {
-    let minutes_since_epoch =
-        (time.naive_utc() - elements.datetime).num_milliseconds() as f64 / 60_000.0;
-    let prediction = constants
-        .propagate(minutes_since_epoch)
-        .map_err(|err| format!("SGP4 传播失败：{err}"))?;
-    let gmst = gmst_radians(time);
-    Ok((
-        teme_to_ecef(prediction.position, gmst),
-        teme_to_ecef(prediction.velocity, gmst),
+    let (position_teme, velocity_teme) = propagate_teme(elements, constants, time)?;
+    let context = crate::time::shared();
+    let gmst = context.gmst_radians(time);
+    Ok(crate::frames::teme_to_pef(
+        position_teme,
+        velocity_teme,
+        gmst,
+        context.polar_motion_radians(time),
     ))
 }
 
-/// 传播单个时刻并返回 TEME→ECEF 后的位置（km）。
+/// 传播单个时刻并返回 TEME→PEF 后的位置（km）。
 fn propagate_ecef(
     elements: &Elements,
     constants: &Constants,
@@ -495,6 +514,11 @@ pub fn propagate_scenario(
         } else {
             None
         };
+        let reference_frame = if numerical_track.is_some() {
+            crate::frames::FRAME_NUMERICAL_EARTH
+        } else {
+            crate::frames::FRAME_SGP4_EARTH
+        };
         let source = match (&numerical_track, &sgp4) {
             (Some(track), _) => StateSource::Numerical {
                 states: &track.states,
@@ -602,6 +626,7 @@ pub fn propagate_scenario(
             satellite_id: satellite.id.clone(),
             name: satellite.name.clone(),
             color: color_of(satellite, index),
+            reference_frame: reference_frame.to_string(),
             samples,
         });
     }
@@ -610,6 +635,8 @@ pub fn propagate_scenario(
         start: format_utc(start),
         end: format_utc(end),
         step_seconds,
+        reference_frame: crate::frames::FRAME_SGP4_EARTH.to_string(),
+        time_context: Some(crate::time::shared().metadata()),
         satellites: tracks,
         sensor_tracks,
         attitude_tracks,
@@ -937,6 +964,13 @@ pub fn compute_access(
         azimuth_max_deg: azimuth_range.map(|(_, maximum)| maximum),
         sensor_id: sensor.map(|item| item.id.clone()),
         sensor_name: sensor.map(|item| item.name.clone()),
+        reference_frame: if numerical_track.is_some() {
+            crate::frames::FRAME_NUMERICAL_EARTH
+        } else {
+            crate::frames::FRAME_SGP4_EARTH
+        }
+        .to_string(),
+        time_context: Some(crate::time::shared().metadata()),
         windows,
     })
 }
@@ -1165,6 +1199,23 @@ pub fn compute_coverage(
         max_visible_seconds: max_visible,
         total_visible_seconds: total_visible,
         satellite_stats,
+        reference_frame: {
+            let has_numerical = satellites
+                .iter()
+                .any(|item| item.propagator_type == "numerical");
+            let has_sgp4 = satellites
+                .iter()
+                .any(|item| item.propagator_type != "numerical");
+            if has_numerical && has_sgp4 {
+                crate::frames::FRAME_MIXED_EARTH
+            } else if has_numerical {
+                crate::frames::FRAME_NUMERICAL_EARTH
+            } else {
+                crate::frames::FRAME_SGP4_EARTH
+            }
+        }
+        .to_string(),
+        time_context: Some(crate::time::shared().metadata()),
         points,
     })
 }
@@ -1298,6 +1349,11 @@ pub struct PropagationCompareReport {
     pub start: String,
     pub end: String,
     pub step_seconds: f64,
+    /// 对比所用地球固连系（两条轨迹统一到 IAU_EARTH）。
+    #[serde(default)]
+    pub reference_frame: String,
+    #[serde(default)]
+    pub time_context: Option<crate::time::TimeMetadata>,
     pub numerical_model: String,
     pub j2_enabled: bool,
     pub drag_enabled: bool,
@@ -1343,7 +1399,12 @@ pub fn compare_propagation(
     for sample_index in 0..count {
         let t_seconds = sample_index as f64 * step_seconds;
         let time = start + ChronoDuration::milliseconds((t_seconds * 1000.0).round() as i64);
-        let (sgp4_position, sgp4_velocity) = propagate_state(&elements, &constants, time)?;
+        let (teme_position, teme_velocity) = propagate_teme(&elements, &constants, time)?;
+        // 统一换到 IAU_EARTH 后比较，避免 PEF 与 IAU_EARTH 的帧差混入传播误差。
+        let (j2000_position, j2000_velocity) = crate::time::shared()
+            .teme_to_j2000_state(teme_position, teme_velocity, time)?;
+        let (sgp4_position, sgp4_velocity) = crate::time::shared()
+            .j2000_to_iau_earth_state(j2000_position, j2000_velocity, time)?;
         let numerical_state = &numerical.states[sample_index];
 
         let [mut sgp4_longitude, sgp4_latitude, sgp4_altitude] =
@@ -1418,12 +1479,14 @@ pub fn compare_propagation(
         satellite_id: format!("{}::sgp4", satellite.id),
         name: format!("{} (SGP4)", satellite.name),
         color: "#4fc3f7".to_string(),
+        reference_frame: crate::frames::FRAME_NUMERICAL_EARTH.to_string(),
         samples: sgp4_samples,
     };
     let numerical_track = SatelliteTrack {
         satellite_id: format!("{}::numerical", satellite.id),
-        name: format!("{} (数值积分)", satellite.name),
+        name: format!("{} (初步数值积分)", satellite.name),
         color: "#ffb74d".to_string(),
+        reference_frame: crate::frames::FRAME_NUMERICAL_EARTH.to_string(),
         samples: numerical_samples,
     };
 
@@ -1433,6 +1496,8 @@ pub fn compare_propagation(
         start: format_utc(start),
         end: format_utc(end),
         step_seconds,
+        reference_frame: crate::frames::FRAME_NUMERICAL_EARTH.to_string(),
+        time_context: Some(crate::time::shared().metadata()),
         numerical_model: numerical.model,
         j2_enabled: numerical.j2_enabled,
         drag_enabled: numerical.drag_enabled,
@@ -1820,6 +1885,23 @@ pub fn compute_constellation_analysis(
         max_visible_seconds: max_visible,
         total_visible_seconds: total_visible,
         satellite_stats,
+        reference_frame: {
+            let has_numerical = satellites
+                .iter()
+                .any(|item| item.propagator_type == "numerical");
+            let has_sgp4 = satellites
+                .iter()
+                .any(|item| item.propagator_type != "numerical");
+            if has_numerical && has_sgp4 {
+                crate::frames::FRAME_MIXED_EARTH
+            } else if has_numerical {
+                crate::frames::FRAME_NUMERICAL_EARTH
+            } else {
+                crate::frames::FRAME_SGP4_EARTH
+            }
+        }
+        .to_string(),
+        time_context: Some(crate::time::shared().metadata()),
         points: coverage_points,
     };
 
@@ -1909,5 +1991,496 @@ pub fn compute_constellation_analysis(
         revisit_points,
         note: "星座级统计：覆盖率为网格点被至少一颗卫星覆盖的比例；平均重访为同一网格点相邻 Access 窗口间隙的均值；最大间隙为分析窗口内的最坏间隙。".to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    use crate::constellation::{self, ConstellationRequest};
+    use crate::scenario::{GroundStationObject, ScenarioData, SensorObject};
+
+    const FIXED_EPOCH: &str = "2026-01-01T00:00:00Z";
+
+    fn fixture_satellite() -> SatelliteObject {
+        let request = ConstellationRequest {
+            name: "阶段2内核测试".to_string(),
+            constellation_type: "walker_delta".to_string(),
+            altitude_km: 550.0,
+            inclination_deg: 53.0,
+            total_satellites: 2,
+            planes: 1,
+            phasing: 0,
+            color_by_plane: false,
+            epoch_utc: Some(FIXED_EPOCH.to_string()),
+            satellites_per_plane: None,
+        };
+        constellation::generate(&request)
+            .expect("按固定历元生成测试卫星")
+            .satellites
+            .remove(0)
+    }
+
+    fn start_time() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+            .single()
+            .expect("构造固定起始时刻")
+    }
+
+    /// 构造一颗 550 km 卫星与星下点地面站的场景。
+    /// 地面站取 t=600 s 的星下点，保证 1200 s 窗口内有一次接近正顶的过境。
+    fn scenario_under_track() -> (ScenarioData, DateTime<Utc>, DateTime<Utc>) {
+        let satellite = fixture_satellite();
+        let start = start_time();
+        let end = start + ChronoDuration::seconds(1200);
+        let states = sample_states(&satellite, start, end, 10.0).expect("采样测试轨道");
+        let geodetic = states
+            .iter()
+            .find(|(t, _, _, _)| (*t - 600.0).abs() < 1e-9)
+            .expect("存在 t=600 s 采样")
+            .3;
+        let station = GroundStationObject {
+            id: "gs-under-track".to_string(),
+            name: "星下点测试站".to_string(),
+            enabled: true,
+            color: String::new(),
+            // geodetic = [经度(度), 纬度(度), 高度(km)]
+            latitude_deg: geodetic[1],
+            longitude_deg: geodetic[0],
+            altitude_km: 0.0,
+            min_elevation_deg: 5.0,
+        };
+        let data = ScenarioData {
+            satellites: vec![satellite],
+            ground_stations: vec![station],
+            sensors: Vec::new(),
+            constellations: Vec::new(),
+        };
+        (data, start, end)
+    }
+
+    fn min_elevation_options() -> AccessOptions {
+        AccessOptions {
+            min_elevation_deg: Some(5.0),
+            ..Default::default()
+        }
+    }
+
+    // ---- 椭球遮挡（earth_occluded）----
+
+    #[test]
+    fn earth_occluded_through_earth_is_true() {
+        // 视线从北极上空穿过地心到南极上空，必然与椭球相交。
+        assert!(
+            earth_occluded([0.0, 0.0, 8000.0], [0.0, 0.0, -8000.0]),
+            "穿过地球内部的视线应判为遮挡"
+        );
+        assert!(
+            earth_occluded([0.0, 0.0, -8000.0], [0.0, 0.0, 8000.0]),
+            "反向穿过地球内部的视线应判为遮挡"
+        );
+    }
+
+    #[test]
+    fn earth_occluded_same_side_short_segment_is_false() {
+        // 两点都在赤道上方 600~800 km，线段不进入椭球，应判为未遮挡。
+        assert!(
+            !earth_occluded([7000.0, 0.0, 0.0], [8000.0, 0.0, 0.0]),
+            "赤道同侧短视线应判为未遮挡"
+        );
+        assert!(
+            !earth_occluded([0.0, 0.0, 7000.0], [0.0, 0.0, 8000.0]),
+            "极轴同侧短视线应判为未遮挡"
+        );
+    }
+
+    #[test]
+    fn earth_occluded_uses_ellipsoid_flattening() {
+        // 距地轴 6370 km、平行于赤道面的视线：6370 km 介于极半径 6356.7519 km
+        // 与赤道半径 6378.1366 km 之间，椭球会在 x≈±322 km 处相交，判为遮挡；
+        // 若误用极半径作圆球则不会相交。
+        assert!(
+            earth_occluded([-10000.0, 6370.0, 0.0], [10000.0, 6370.0, 0.0]),
+            "赤道方向 6370 km 掠射应因扁率判为遮挡（容差：解析求交，无额外容差）"
+        );
+        // 距赤道面 6370 km、平行于赤道面的视线高于极半径 6356.7519 km，
+        // 不与椭球相交；若误用赤道半径作圆球则会误判遮挡。
+        assert!(
+            !earth_occluded([-10000.0, 0.0, 6370.0], [10000.0, 0.0, 6370.0]),
+            "极区方向 6370 km 掠射应因扁率判为未遮挡"
+        );
+    }
+
+    #[test]
+    fn earth_occluded_pins_endpoint_t_threshold() {
+        // 现行实现只接受 t ∈ (0.02, 0.98) 的交点（t 为线段参数）。
+        // from=(6500,0,0) → to=(0,0,0) 时升交点 t1≈0.01876 < 0.02，被端点阈值忽略，
+        // 因此即便视线进入地球也返回 false；这是对现行内核行为的回归约束。
+        assert!(
+            !earth_occluded([6500.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            "t1≈0.01876 落在端点阈值外，现行实现应判为未遮挡"
+        );
+        // from=(6900,0,0) 时 t1≈0.0756 ∈ (0.02, 0.98)，应判为遮挡。
+        assert!(
+            earth_occluded([6900.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            "t1≈0.0756 落在阈值内，应判为遮挡"
+        );
+    }
+
+    // ---- Access 窗口边界细化（compute_access）----
+
+    #[test]
+    fn access_edges_are_consistent_between_coarse_and_fine_steps() {
+        let (data, start, end) = scenario_under_track();
+        let satellite_id = data.satellites[0].id.clone();
+        let station_id = data.ground_stations[0].id.clone();
+
+        let coarse = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            60.0,
+            &min_elevation_options(),
+        )
+        .expect("60 s 步长 Access");
+        let fine = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            10.0,
+            &min_elevation_options(),
+        )
+        .expect("10 s 步长 Access");
+
+        assert!(
+            !coarse.windows.is_empty(),
+            "1200 s 窗口内应至少有一次过境，实际窗口数 {}",
+            coarse.window_count
+        );
+        assert_eq!(
+            coarse.window_count, fine.window_count,
+            "粗/细步长的窗口个数应一致"
+        );
+        for (coarse_window, fine_window) in coarse.windows.iter().zip(fine.windows.iter()) {
+            let rise_delta = (coarse_window.start_seconds - fine_window.start_seconds).abs();
+            let set_delta = (coarse_window.end_seconds - fine_window.end_seconds).abs();
+            assert!(
+                rise_delta <= 0.05,
+                "窗口 {} 升起边沿偏差 {rise_delta} s 超过 0.05 s",
+                coarse_window.index
+            );
+            assert!(
+                set_delta <= 0.05,
+                "窗口 {} 落下边沿偏差 {set_delta} s 超过 0.05 s",
+                coarse_window.index
+            );
+        }
+
+        // 细化确实发生：至少一个边沿不落在 60 s 粗网格点上。
+        let edges: Vec<(f64, f64)> = coarse
+            .windows
+            .iter()
+            .map(|window| (window.start_seconds, window.end_seconds))
+            .collect();
+        let off_grid = edges.iter().any(|(rise, set)| {
+            let rise_offset = rise.rem_euclid(60.0);
+            let set_offset = set.rem_euclid(60.0);
+            (rise_offset > 0.01 && rise_offset < 59.99)
+                || (set_offset > 0.01 && set_offset < 59.99)
+        });
+        assert!(
+            off_grid,
+            "边沿应落在粗步长网格之间，实测边沿（秒）：{edges:?}"
+        );
+    }
+
+    #[test]
+    fn access_refined_boundary_flips_constraint_state() {
+        let (data, start, end) = scenario_under_track();
+        let satellite_id = data.satellites[0].id.clone();
+        let station_id = data.ground_stations[0].id.clone();
+        let report = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            10.0,
+            &min_elevation_options(),
+        )
+        .expect("10 s 步长 Access");
+        let window = report.windows.first().expect("应存在过境窗口");
+
+        let satellite = &data.satellites[0];
+        let station = &data.ground_stations[0];
+        let (elements, constants) = prepare(satellite).expect("初始化 SGP4");
+        let source = StateSource::Sgp4 {
+            elements: &elements,
+            constants: &constants,
+        };
+        let latitude = station.latitude_deg.to_radians();
+        let longitude = station.longitude_deg.to_radians();
+        let (sin_lat, cos_lat) = latitude.sin_cos();
+        let (sin_lon, cos_lon) = longitude.sin_cos();
+        let context = AccessContext {
+            source,
+            satellite,
+            start,
+            station_position: station_ecef(station),
+            up: [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat],
+            east: [-sin_lon, cos_lon, 0.0],
+            north: [-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat],
+            min_elevation: 5.0,
+            azimuth_range: None,
+            sensor: None,
+            sensor_target: None,
+        };
+
+        // 边沿两侧各取 0.1 s（小步长 10 s 的一小部分），验证约束状态翻转。
+        let delta = 0.1;
+        let rise_before = context
+            .evaluate(window.start_seconds - delta)
+            .expect("升起前评估");
+        let rise_after = context
+            .evaluate(window.start_seconds + delta)
+            .expect("升起后评估");
+        assert!(
+            !rise_before.ok,
+            "升起时刻前 {delta} s 应不满足约束（仰角 {}°）",
+            rise_before.elevation_deg
+        );
+        assert!(
+            rise_after.ok,
+            "升起时刻后 {delta} s 应满足约束（仰角 {}°）",
+            rise_after.elevation_deg
+        );
+
+        let set_before = context
+            .evaluate(window.end_seconds - delta)
+            .expect("落下前评估");
+        let set_after = context
+            .evaluate(window.end_seconds + delta)
+            .expect("落下后评估");
+        assert!(
+            set_before.ok,
+            "落下时刻前 {delta} s 应满足约束（仰角 {}°）",
+            set_before.elevation_deg
+        );
+        assert!(
+            !set_after.ok,
+            "落下时刻后 {delta} s 应不满足约束（仰角 {}°）",
+            set_after.elevation_deg
+        );
+    }
+
+    #[test]
+    fn access_window_endpoints_are_pinned_to_analysis_bounds() {
+        let (data, start, end) = scenario_under_track();
+        let satellite_id = data.satellites[0].id.clone();
+        let station_id = data.ground_stations[0].id.clone();
+        let report = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            60.0,
+            &min_elevation_options(),
+        )
+        .expect("60 s 步长 Access");
+        let longest = report
+            .windows
+            .iter()
+            .max_by(|left, right| {
+                left.duration_seconds
+                    .partial_cmp(&right.duration_seconds)
+                    .expect("窗口时长为有限值")
+            })
+            .expect("应存在过境窗口");
+        assert!(
+            longest.duration_seconds > 240.0,
+            "最长窗口仅 {} s，不足以构造端点测试",
+            longest.duration_seconds
+        );
+
+        // 把分析区间缩到窗口内部：两端都应可见，边界必须钉在 0 与 total_seconds。
+        let inner_start = start
+            + ChronoDuration::milliseconds(
+                ((longest.start_seconds + 120.0) * 1000.0).round() as i64,
+            );
+        let inner_end = start
+            + ChronoDuration::milliseconds(
+                ((longest.end_seconds - 120.0) * 1000.0).round() as i64,
+            );
+        let total_seconds = (inner_end - inner_start).num_milliseconds() as f64 / 1000.0;
+        let inner = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            inner_start,
+            inner_end,
+            60.0,
+            &min_elevation_options(),
+        )
+        .expect("子区间 Access");
+
+        assert_eq!(inner.window_count, 1, "子区间内应只有一个窗口");
+        let window = &inner.windows[0];
+        assert!(
+            (window.start_seconds - 0.0).abs() < 1e-9,
+            "分析起点已可见时窗口起点应为 0 s，实际 {} s",
+            window.start_seconds
+        );
+        assert!(
+            (window.end_seconds - total_seconds).abs() < 1e-9,
+            "分析终点仍可见时窗口终点应为 {total_seconds} s，实际 {} s",
+            window.end_seconds
+        );
+    }
+
+    #[test]
+    fn access_sensor_fov_drives_window_edges() {
+        let (mut data, start, end) = scenario_under_track();
+        let satellite_id = data.satellites[0].id.clone();
+        let station_id = data.ground_stations[0].id.clone();
+        let sensor = SensorObject {
+            id: "sen-nadir".to_string(),
+            name: "星下点窄视场".to_string(),
+            enabled: true,
+            color: String::new(),
+            satellite_id: satellite_id.clone(),
+            shape: "conical".to_string(),
+            half_angle_deg: 20.0,
+            horizontal_fov_deg: 20.0,
+            vertical_fov_deg: 20.0,
+            pointing_mode: "nadir".to_string(),
+            body_boresight: [0.0, 0.0, 1.0],
+            fixed_azimuth_deg: 0.0,
+            fixed_off_nadir_deg: 0.0,
+            target_station_id: None,
+            max_range_km: 3000.0,
+        };
+        data.sensors.push(sensor);
+
+        let plain = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            20.0,
+            &min_elevation_options(),
+        )
+        .expect("无传感器 Access");
+        let sensor_coarse = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            20.0,
+            &AccessOptions {
+                min_elevation_deg: Some(5.0),
+                sensor_id: Some("sen-nadir".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("传感器约束 Access（20 s）");
+        let sensor_fine = compute_access(
+            &data,
+            &satellite_id,
+            &station_id,
+            start,
+            end,
+            5.0,
+            &AccessOptions {
+                min_elevation_deg: Some(5.0),
+                sensor_id: Some("sen-nadir".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("传感器约束 Access（5 s）");
+
+        assert!(
+            !sensor_coarse.windows.is_empty(),
+            "星下点窄视场应产生窗口，实际 0 个"
+        );
+        assert_eq!(
+            sensor_coarse.window_count, sensor_fine.window_count,
+            "传感器约束下粗/细步长窗口数应一致"
+        );
+        for (coarse_window, fine_window) in
+            sensor_coarse.windows.iter().zip(sensor_fine.windows.iter())
+        {
+            let rise_delta = (coarse_window.start_seconds - fine_window.start_seconds).abs();
+            let set_delta = (coarse_window.end_seconds - fine_window.end_seconds).abs();
+            assert!(
+                rise_delta <= 0.05,
+                "视场窗口 {} 升起边沿偏差 {rise_delta} s 超过 0.05 s",
+                coarse_window.index
+            );
+            assert!(
+                set_delta <= 0.05,
+                "视场窗口 {} 落下边沿偏差 {set_delta} s 超过 0.05 s",
+                coarse_window.index
+            );
+        }
+
+        let plain_window = plain.windows.first().expect("无传感器时应存在过境窗口");
+        let sensor_window = sensor_coarse
+            .windows
+            .first()
+            .expect("传感器约束下应存在窗口");
+        assert!(
+            sensor_window.start_seconds - plain_window.start_seconds > 60.0,
+            "视场窗口应比纯仰角窗口晚开始，实际差值 {} s",
+            sensor_window.start_seconds - plain_window.start_seconds
+        );
+        assert!(
+            plain_window.end_seconds - sensor_window.end_seconds > 60.0,
+            "视场窗口应比纯仰角窗口早结束，实际差值 {} s",
+            plain_window.end_seconds - sensor_window.end_seconds
+        );
+
+        // 视场边沿处仰角已明显高于 5° 最小仰角，说明触发翻转的是传感器视场。
+        let satellite = &data.satellites[0];
+        let station = &data.ground_stations[0];
+        let (elements, constants) = prepare(satellite).expect("初始化 SGP4");
+        let source = StateSource::Sgp4 {
+            elements: &elements,
+            constants: &constants,
+        };
+        let latitude = station.latitude_deg.to_radians();
+        let longitude = station.longitude_deg.to_radians();
+        let (sin_lat, cos_lat) = latitude.sin_cos();
+        let (sin_lon, cos_lon) = longitude.sin_cos();
+        let context = AccessContext {
+            source,
+            satellite,
+            start,
+            station_position: station_ecef(station),
+            up: [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat],
+            east: [-sin_lon, cos_lon, 0.0],
+            north: [-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat],
+            min_elevation: 5.0,
+            azimuth_range: None,
+            sensor: None,
+            sensor_target: None,
+        };
+        let at_edge = context
+            .evaluate(sensor_window.start_seconds + 0.1)
+            .expect("视场边沿内侧评估");
+        assert!(at_edge.ok, "视场窗口内仰角约束理应满足");
+        assert!(
+            at_edge.elevation_deg > 20.0,
+            "视场边沿仰角仅 {}°，不足以证明由视场而非仰角触发",
+            at_edge.elevation_deg
+        );
+    }
 }
 

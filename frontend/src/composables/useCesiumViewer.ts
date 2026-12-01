@@ -91,7 +91,9 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
 
     const scene = instance.scene
     scene.backgroundColor = Cesium.Color.fromCssColorString('#04060b')
-    scene.globe.baseColor = Cesium.Color.fromCssColorString('#0b1526')
+    // 空场景或影像加载失败时，地球本体仍以可辨识的底色显示，避免整块黑屏。
+    scene.globe.baseColor = Cesium.Color.fromCssColorString('#17324f')
+    scene.globe.show = true
     scene.globe.enableLighting = false
     scene.globe.showGroundAtmosphere = true
     scene.globe.maximumScreenSpaceError = 2
@@ -373,9 +375,37 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
               length,
               topRadius: length * Math.tan(Cesium.Math.toRadians(track.half_angle_deg)),
               bottomRadius: 0,
-              material: color.withAlpha(0.18),
+              material: color.withAlpha(0.22),
               outline: true,
-              outlineColor: color.withAlpha(0.5)
+              outlineColor: color.withAlpha(0.55)
+            }
+          })
+        )
+        // 近景时半透明锥体容易与地球融为一体，额外绘制底面轮廓与轴线，保证可辨认。
+        entities.push(
+          instance.entities.add({
+            id: `sensor-rim-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: [] as Cesium.Cartesian3[],
+              width: 2,
+              arcType: Cesium.ArcType.NONE,
+              material: color.withAlpha(0.9)
+            }
+          })
+        )
+        entities.push(
+          instance.entities.add({
+            id: `sensor-axis-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: [] as Cesium.Cartesian3[],
+              width: 1.2,
+              arcType: Cesium.ArcType.NONE,
+              material: new Cesium.PolylineDashMaterialProperty({
+                color: color.withAlpha(0.85),
+                dashLength: 10
+              })
             }
           })
         )
@@ -541,6 +571,48 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           quaternionFromFrame(frame)
         )
         entity.show = true
+
+        // 锥底面轮廓与轴线：近距离观察时仍可辨认传感器视场。
+        const farCenter = Cesium.Cartesian3.add(
+          apex,
+          Cesium.Cartesian3.multiplyByScalar(boresight, length, new Cesium.Cartesian3()),
+          new Cesium.Cartesian3()
+        )
+        const radius = length * Math.tan(Cesium.Math.toRadians(visual.track.half_angle_deg))
+        const segments = 48
+        const rim: Cesium.Cartesian3[] = []
+        for (let index = 0; index <= segments; index += 1) {
+          const angle = (index / segments) * Cesium.Math.TWO_PI
+          rim.push(
+            Cesium.Cartesian3.add(
+              farCenter,
+              Cesium.Cartesian3.add(
+                Cesium.Cartesian3.multiplyByScalar(
+                  right,
+                  Math.cos(angle) * radius,
+                  new Cesium.Cartesian3()
+                ),
+                Cesium.Cartesian3.multiplyByScalar(
+                  up,
+                  Math.sin(angle) * radius,
+                  new Cesium.Cartesian3()
+                ),
+                new Cesium.Cartesian3()
+              ),
+              new Cesium.Cartesian3()
+            )
+          )
+        }
+        const rimEntity = visual.entities[1]
+        if (rimEntity?.polyline) {
+          rimEntity.polyline.positions = new Cesium.ConstantProperty(rim)
+          rimEntity.show = true
+        }
+        const axisEntity = visual.entities[2]
+        if (axisEntity?.polyline) {
+          axisEntity.polyline.positions = new Cesium.ConstantProperty([apex, farCenter])
+          axisEntity.show = true
+        }
       }
     }
   }
@@ -1062,18 +1134,32 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     })
   }
 
-  function flyToLocation(longitude: number, latitude: number, altitudeKm = 0) {
+  /**
+   * 飞向目标位置。
+   *
+   * 相机高度 = 目标高度 + 观察距离：地面站/传感器目标保留约 2500 km 的周边视野，
+   * 卫星目标在轨高之外再留约 4000 km，避免直接贴地或钻进目标内部。
+   */
+  function flyToLocation(
+    longitude: number,
+    latitude: number,
+    altitudeKm = 0,
+    rangeKm?: number
+  ) {
     const instance = viewer.value
     if (!instance) return
+    const range = rangeKm ?? (altitudeKm > 100 ? 4_000 : 2_500)
+    const height = altitudeKm * 1000 + range * 1000
     instance.camera.flyTo({
-      destination: Cesium.Cartesian3.fromDegrees(
-        longitude,
-        latitude,
-        Math.max(altitudeKm * 1000, 600_000)
-      ),
-      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-70), roll: 0 },
+      destination: Cesium.Cartesian3.fromDegrees(longitude, latitude, height),
+      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-60), roll: 0 },
       duration: 1.0
     })
+  }
+
+  function resize() {
+    const instance = viewer.value
+    if (instance && !instance.isDestroyed()) instance.resize()
   }
 
   function destroy() {
@@ -1093,6 +1179,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     renderScenario,
     applyEnabledStates,
     setPlayhead,
+    resize,
     highlightAccess,
     showCoverage,
     clearCoverage,

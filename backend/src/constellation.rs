@@ -357,3 +357,193 @@ pub fn generate(request: &ConstellationRequest) -> Result<ConstellationGeneratio
         satellites,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCH: &str = "2026-01-01T00:00:00Z";
+
+    fn request(kind: &str, total: u32, planes: u32, phasing: u32) -> ConstellationRequest {
+        ConstellationRequest {
+            name: "阶段2星座测试".to_string(),
+            constellation_type: kind.to_string(),
+            altitude_km: 550.0,
+            inclination_deg: 53.0,
+            total_satellites: total,
+            planes,
+            phasing,
+            color_by_plane: false,
+            epoch_utc: Some(EPOCH.to_string()),
+            satellites_per_plane: None,
+        }
+    }
+
+    /// 解析 TLE 第二行（1-based 列区间：倾角 9-16、RAAN 18-25、偏心率 27-33、
+    /// 近地点幅角 35-42、平近点角 44-51、平均运动 53-63）。
+    fn parse_line2(line2: &str) -> (f64, f64, f64, f64, f64, f64) {
+        assert!(line2.len() >= 63, "TLE 第二行长度 {} 不足 63", line2.len());
+        let inclination = line2[8..16].trim().parse::<f64>().expect("倾角");
+        let raan = line2[17..25].trim().parse::<f64>().expect("升交点赤经");
+        let eccentricity = format!("0.{}", line2[26..33].trim())
+            .parse::<f64>()
+            .expect("偏心率");
+        let arg_perigee = line2[34..42].trim().parse::<f64>().expect("近地点幅角");
+        let mean_anomaly = line2[43..51].trim().parse::<f64>().expect("平近点角");
+        let mean_motion = line2[52..63].trim().parse::<f64>().expect("平均运动");
+        (
+            inclination,
+            raan,
+            eccentricity,
+            arg_perigee,
+            mean_anomaly,
+            mean_motion,
+        )
+    }
+
+    fn analytic_period_minutes(altitude_km: f64) -> f64 {
+        let semi_major_axis = 6378.1366 + altitude_km;
+        2.0 * std::f64::consts::PI * (semi_major_axis.powi(3) / 398_600.4418).sqrt() / 60.0
+    }
+
+    #[test]
+    fn walker_delta_matches_analytic_phasing() {
+        let report = generate(&request("walker_delta", 24, 3, 1)).expect("生成 Walker Delta");
+        assert_eq!(report.planes, 3, "轨道面数应为 3");
+        assert_eq!(report.satellites_per_plane, 8, "每面卫星数应为 8");
+        assert_eq!(report.satellites.len(), 24, "卫星总数应为 24");
+
+        for (plane_index, plane) in report.plane_details.iter().enumerate() {
+            let expected_raan = plane_index as f64 * 360.0 / 3.0;
+            assert!(
+                (plane.raan_deg - expected_raan).abs() < 1e-9,
+                "面 {} 的 RAAN 应为 {expected_raan}°，实际 {}°",
+                plane.index,
+                plane.raan_deg
+            );
+        }
+
+        for plane in 0usize..3 {
+            for slot in 0usize..8 {
+                let satellite = &report.satellites[plane * 8 + slot];
+                let (_, raan, _, _, mean_anomaly, _) = parse_line2(&satellite.tle_line2);
+                let expected_raan = plane as f64 * 120.0;
+                // TLE 字段精度为 4 位小数，容差取 1e-4°。
+                assert!(
+                    (raan - expected_raan).abs() < 1e-4,
+                    "P{}-S{} 的 RAAN 应为 {expected_raan}°，实际 {raan}°",
+                    plane + 1,
+                    slot + 1
+                );
+                let expected_mean_anomaly =
+                    (slot as f64 * 45.0 + plane as f64 * 360.0 / 24.0).rem_euclid(360.0);
+                assert!(
+                    (mean_anomaly - expected_mean_anomaly).abs() < 1e-4,
+                    "P{}-S{} 的平近点角应为 {expected_mean_anomaly}°，实际 {mean_anomaly}°",
+                    plane + 1,
+                    slot + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn walker_star_spreads_raan_over_180_degrees() {
+        let report = generate(&request("walker_star", 18, 6, 1)).expect("生成 Walker Star");
+        assert_eq!(report.planes, 6, "Star 轨道面数应为 6");
+        assert_eq!(report.satellites_per_plane, 3, "每面卫星数应为 3");
+
+        for (plane_index, plane) in report.plane_details.iter().enumerate() {
+            let expected_raan = plane_index as f64 * 180.0 / 6.0;
+            assert!(
+                (plane.raan_deg - expected_raan).abs() < 1e-9,
+                "Star 面 {} 的 RAAN 应为 {expected_raan}°（180° 展宽），实际 {}°",
+                plane.index,
+                plane.raan_deg
+            );
+            let satellite = &report.satellites[plane_index * 3];
+            let (_, raan, _, _, _, _) = parse_line2(&satellite.tle_line2);
+            assert!(
+                (raan - expected_raan).abs() < 1e-4,
+                "Star 面 {} 的 TLE RAAN 应为 {expected_raan}°，实际 {raan}°",
+                plane.index
+            );
+        }
+    }
+
+    #[test]
+    fn phasing_changes_inter_plane_mean_anomaly() {
+        let without = generate(&request("walker_delta", 12, 3, 0)).expect("phasing=0");
+        let with = generate(&request("walker_delta", 12, 3, 1)).expect("phasing=1");
+
+        for slot in 0usize..4 {
+            let (_, _, _, _, base, _) = parse_line2(&without.satellites[slot].tle_line2);
+            let (_, _, _, _, shifted, _) = parse_line2(&with.satellites[slot].tle_line2);
+            assert!(
+                (base - shifted).abs() < 1e-9,
+                "第 0 面平近点角不应受相位因子影响"
+            );
+        }
+
+        for slot in 0usize..4 {
+            let (_, _, _, _, base, _) = parse_line2(&without.satellites[4 + slot].tle_line2);
+            let (_, _, _, _, shifted, _) = parse_line2(&with.satellites[4 + slot].tle_line2);
+            let delta = (shifted - base).rem_euclid(360.0);
+            // 12 星 3 面、相位因子 1：面间错开 360/12 = 30°。
+            assert!(
+                (delta - 30.0).abs() < 1e-4,
+                "第 1 面平近点角应比 phasing=0 时超前 30°，实际 {delta}°"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_generation_is_stable_for_fixed_epoch() {
+        let first = generate(&request("walker_delta", 24, 3, 1)).expect("首次生成");
+        let second = generate(&request("walker_delta", 24, 3, 1)).expect("重复生成");
+        assert_eq!(first.satellites.len(), second.satellites.len());
+        for (left, right) in first.satellites.iter().zip(second.satellites.iter()) {
+            assert_eq!(left.tle_line1, right.tle_line1, "TLE 第一行应逐星稳定");
+            assert_eq!(left.tle_line2, right.tle_line2, "TLE 第二行应逐星稳定");
+        }
+        let analytic = analytic_period_minutes(550.0);
+        assert!(
+            (first.orbital_period_minutes - analytic).abs() < 1e-9,
+            "轨道周期应为解析二体周期 {analytic} min，实际 {} min",
+            first.orbital_period_minutes
+        );
+    }
+
+    #[test]
+    fn invalid_requests_are_rejected() {
+        assert!(
+            generate(&request("walker_delta", 10, 3, 0)).is_err(),
+            "总数不能被面数整除应报错"
+        );
+        assert!(
+            generate(&request("walker_delta", 12, 3, 3)).is_err(),
+            "相位因子 >= 面数应报错"
+        );
+        assert!(
+            generate(&request("walker_x", 12, 3, 0)).is_err(),
+            "未知构型应报错"
+        );
+        assert!(
+            generate(&request("streets", 12, 3, 0)).is_ok(),
+            "街道式在整除时应可生成"
+        );
+    }
+
+    #[test]
+    fn generated_tles_parse_with_sgp4() {
+        let report = generate(&request("walker_delta", 24, 3, 1)).expect("生成 Walker Delta");
+        for satellite in &report.satellites {
+            sgp4::Elements::from_tle(
+                None,
+                satellite.tle_line1.as_bytes(),
+                satellite.tle_line2.as_bytes(),
+            )
+            .unwrap_or_else(|err| panic!("卫星 {} 的 TLE 无法解析：{err}", satellite.name));
+        }
+    }
+}

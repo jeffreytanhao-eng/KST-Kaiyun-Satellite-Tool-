@@ -1,23 +1,24 @@
-//! Dormand-Prince (DOPRI5) 自适应数值积分传播器。
+//! Dormand-Prince (DOPRI5) 自适应数值积分传播器（初步数值传播器）。
 //!
 //! 力模型包含：
 //! - 中心引力；
 //! - J2 非球形摄动（`J2 = 1.08262668e-3`，`Re = 6378.1366 km`）；
-//! - 大气阻力（复用项目内嵌的 NRLMSISE-00 密度，相对速度扣除地球自转牵连速度）。
+//! - 大气阻力（复用项目内嵌的 NRLMSISE-00 密度，相对速度在地固系中计算）。
 //!
-//! 积分在惯性系完成，输出与 SGP4 一致的地固系状态序列。步长由 5 阶/4 阶嵌入对
-//! 的误差估计自适应控制，并设置步数、步长上下限保护，避免长时间任务阻塞。
-//!
-//! 积分器与力模型结构参考 `ssmichael1/satkit` 与 `duncaneddy/brahe` 的公开实现，
-//! 本项目未直接依赖这两个库，评估结论见 `doc/KST_Phase3_开源评估.md`。
+//! 积分在 **J2000** 惯性系完成，初值由 SGP4 的 TEME 状态换算而来；输出使用
+//! `stkcraft-geocalc` 的 `J2000 → IAU_EARTH` 公开能力转换到地固系，并标注参考系。
+//! 本传播器是「初步数值传播器」，不等同于 STK HPOP，也不宣称对等 HPOP。
+//! 积分器与力模型结构参考 `ssmichael1/satkit` 与 `duncaneddy/brahe` 的公开实现。
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::orbit::{ecef_to_geodetic, gmst_radians, prepare, propagate_state};
+use crate::frames;
+use crate::orbit::{ecef_to_geodetic, prepare, propagate_teme};
 use crate::scenario::SatelliteObject;
 use crate::sensor::dot;
 use crate::spaceenv::{nrlmsise00, Nrlmsise00Activity, Nrlmsise00Ap, Nrlmsise00Input};
+use crate::time;
 
 /// 地球引力常数（km³/s²）。
 const EARTH_MU: f64 = 398_600.441_8;
@@ -25,8 +26,6 @@ const EARTH_MU: f64 = 398_600.441_8;
 const EARTH_J2: f64 = 1.082_626_68e-3;
 /// 地球赤道半径（km）。
 const EARTH_RADIUS_KM: f64 = 6_378.136_6;
-/// 地球自转角速度（rad/s）。
-const EARTH_ROTATION_RAD_S: f64 = 7.292_115_9e-5;
 
 /// 积分配置上限。
 const MAX_STEPS: usize = 500_000;
@@ -36,7 +35,7 @@ const INITIAL_STEP_SECONDS: f64 = 60.0;
 const ABS_TOLERANCE_POSITION_KM: f64 = 1e-6;
 const ABS_TOLERANCE_VELOCITY_KM_S: f64 = 1e-9;
 
-/// 数值积分输出状态（地固系，速度仅做轴向旋转，与 SGP4 输出一致）。
+/// 数值积分输出状态（IAU_EARTH 地固系，速度含地球自转牵连项）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct NumericalState {
     pub t_seconds: f64,
@@ -60,33 +59,16 @@ pub struct NumericalTrack {
     pub states: Vec<NumericalState>,
     pub stats: IntegrationStats,
     pub model: String,
+    /// 输出状态所在的地球固连系名称。
+    #[serde(default)]
+    pub reference_frame: String,
     pub j2_enabled: bool,
     pub drag_enabled: bool,
 }
 
-/// 地固系 → 惯性系（绕 Z 轴转 GMST）。
-fn ecef_to_inertial(vector: [f64; 3], gmst: f64) -> [f64; 3] {
-    let (sin, cos) = gmst.sin_cos();
-    [
-        cos * vector[0] - sin * vector[1],
-        sin * vector[0] + cos * vector[1],
-        vector[2],
-    ]
-}
-
-/// 惯性系 → 地固系。
-fn inertial_to_ecef(vector: [f64; 3], gmst: f64) -> [f64; 3] {
-    let (sin, cos) = gmst.sin_cos();
-    [
-        cos * vector[0] + sin * vector[1],
-        -sin * vector[0] + cos * vector[1],
-        vector[2],
-    ]
-}
-
-/// 计算给定时刻、惯性系状态下的加速度（km/s²）。
+/// 计算给定时刻、J2000 惯性系状态下的加速度（km/s²）。
 #[allow(clippy::too_many_arguments)]
-fn acceleration(
+pub(crate) fn acceleration(
     position: [f64; 3],
     velocity: [f64; 3],
     time: DateTime<Utc>,
@@ -118,10 +100,10 @@ fn acceleration(
         acceleration[2] += scale * position[2] * (3.0 - 5.0 * z_sq_over_r_sq);
     }
 
-    // 大气阻力。
+    // 大气阻力：在 IAU_EARTH 地固系中计算相对速度（大气随地球共转）。
     if drag_enabled {
-        let gmst = gmst_radians(time);
-        let position_ecef = inertial_to_ecef(position, gmst);
+        let (position_ecef, velocity_ecef) =
+            time::shared().j2000_to_iau_earth_state(position, velocity, time)?;
         let [longitude_deg, latitude_deg, altitude_km] = ecef_to_geodetic(position_ecef)?;
 
         if (0.0..=1_000.0).contains(&altitude_km) {
@@ -145,21 +127,20 @@ fn acceleration(
                 .map_err(|err| format!("大气密度计算失败：{err}"))?
                 .effective_density_kg_m3;
 
-            // 相对速度：扣除地球自转牵连速度（惯性系）。
-            let relative_velocity = [
-                velocity[0] + EARTH_ROTATION_RAD_S * position[1],
-                velocity[1] - EARTH_ROTATION_RAD_S * position[0],
-                velocity[2],
-            ];
-            let speed = dot(relative_velocity, relative_velocity).sqrt();
+            // 地固系速度即相对大气速度，牵引方向需换回 J2000 惯性系。
+            let speed = dot(velocity_ecef, velocity_ecef).sqrt();
             if density > 0.0 && speed > 0.0 {
+                let et = time::shared().et(time)?;
+                let rotation = time::shared().j2000_to_iau_earth(et)?;
+                let relative_velocity_j2000 =
+                    frames::mat_vec(&frames::transpose(&rotation.rotation), &velocity_ecef);
                 let coefficient = -0.5 * density * options.drag_coefficient * options.area_m2
                     / options.mass_kg
                     * 1000.0
                     * speed;
-                acceleration[0] += coefficient * relative_velocity[0];
-                acceleration[1] += coefficient * relative_velocity[1];
-                acceleration[2] += coefficient * relative_velocity[2];
+                acceleration[0] += coefficient * relative_velocity_j2000[0];
+                acceleration[1] += coefficient * relative_velocity_j2000[1];
+                acceleration[2] += coefficient * relative_velocity_j2000[2];
             }
         }
     }
@@ -362,7 +343,7 @@ fn dopri5_step(
     Ok(StepResult { state: next, error })
 }
 
-/// 使用 DOPRI5 自适应积分，按固定采样间隔输出地固系状态。
+/// 使用 DOPRI5 自适应积分，按固定采样间隔输出 IAU_EARTH 地固系状态。
 pub fn propagate(
     satellite: &SatelliteObject,
     start: DateTime<Utc>,
@@ -382,15 +363,17 @@ pub fn propagate(
     }
 
     let (elements, constants) = prepare(satellite)?;
-    let (position_ecef, velocity_ecef) = propagate_state(&elements, &constants, start)?;
-    let gmst_start = gmst_radians(start);
+    // 初值：SGP4 的 TEME 状态换算到 J2000 惯性系后积分。
+    let (teme_position, teme_velocity) = propagate_teme(&elements, &constants, start)?;
+    let (position_j2000, velocity_j2000) =
+        time::shared().teme_to_j2000_state(teme_position, teme_velocity, start)?;
     let mut state = [
-        ecef_to_inertial(position_ecef, gmst_start)[0],
-        ecef_to_inertial(position_ecef, gmst_start)[1],
-        ecef_to_inertial(position_ecef, gmst_start)[2],
-        ecef_to_inertial(velocity_ecef, gmst_start)[0],
-        ecef_to_inertial(velocity_ecef, gmst_start)[1],
-        ecef_to_inertial(velocity_ecef, gmst_start)[2],
+        position_j2000[0],
+        position_j2000[1],
+        position_j2000[2],
+        velocity_j2000[0],
+        velocity_j2000[1],
+        velocity_j2000[2],
     ];
 
     let j2_enabled = satellite.enable_j2;
@@ -398,17 +381,22 @@ pub fn propagate(
     let rtol = satellite.integrator_tolerance.clamp(1e-12, 1e-3);
 
     let mut states = Vec::with_capacity(count);
-    let push_state = |t: f64, state: &[f64; 6], out: &mut Vec<NumericalState>| {
+    let push_state = |t: f64, state: &[f64; 6], out: &mut Vec<NumericalState>| -> Result<(), String> {
         let time = start + chrono::Duration::milliseconds((t * 1000.0).round() as i64);
-        let gmst = gmst_radians(time);
+        let (position, velocity) = time::shared().j2000_to_iau_earth_state(
+            [state[0], state[1], state[2]],
+            [state[3], state[4], state[5]],
+            time,
+        )?;
         out.push(NumericalState {
             t_seconds: t,
-            position: inertial_to_ecef([state[0], state[1], state[2]], gmst),
-            velocity: inertial_to_ecef([state[3], state[4], state[5]], gmst),
+            position,
+            velocity,
         });
+        Ok(())
     };
 
-    push_state(0.0, &state, &mut states);
+    push_state(0.0, &state, &mut states)?;
 
     let mut t = 0.0_f64;
     let mut current_step = INITIAL_STEP_SECONDS.min(step_seconds.max(MIN_STEP_SECONDS));
@@ -468,7 +456,7 @@ pub fn propagate(
             }
         }
 
-        push_state(target, &state, &mut states);
+        push_state(target, &state, &mut states)?;
     }
 
     let stats = IntegrationStats {
@@ -487,6 +475,7 @@ pub fn propagate(
         states,
         stats,
         model: "DOPRI5 + 中心引力 + J2 + NRLMSISE-00 阻力".to_string(),
+        reference_frame: frames::FRAME_NUMERICAL_EARTH.to_string(),
         j2_enabled,
         drag_enabled,
     })

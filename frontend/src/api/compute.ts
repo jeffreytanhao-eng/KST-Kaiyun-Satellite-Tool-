@@ -17,8 +17,14 @@ export interface StateVector {
 export interface StateResult {
   epoch: string
   et_seconds: number
-  eci: StateVector
-  ecef: StateVector
+  /** J2000 惯性系状态。 */
+  j2000: StateVector
+  /** IAU_EARTH 地固系状态（含帧旋转率）。 */
+  earth_fixed: StateVector
+  reference_frames: {
+    inertial: string
+    earth_fixed: string
+  }
   longitude_deg: number
   latitude_deg: number
   altitude_km: number

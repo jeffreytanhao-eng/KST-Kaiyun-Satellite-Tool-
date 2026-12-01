@@ -313,3 +313,74 @@ fn mean_to_true(mean_anomaly: f64, eccentricity: f64) -> f64 {
     let cos_nu = (cos_e - eccentricity) / (1.0 - eccentricity * cos_e);
     sin_nu.atan2(cos_nu)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_elements() -> OrbitElements {
+        OrbitElements {
+            semi_major_axis_km: 7_000.0,
+            eccentricity: 0.01,
+            inclination_deg: 51.6,
+            raan_deg: 30.0,
+            arg_perigee_deg: 40.0,
+            true_anomaly_deg: 0.0,
+        }
+    }
+
+    fn norm(vector: [f64; 3]) -> f64 {
+        (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt()
+    }
+
+    /// 开普勒路径（J2000 惯性系）的二体解析周期。
+    #[test]
+    fn period_matches_analytic_two_body() {
+        let context = SpaceContext::new().expect("空间上下文");
+        let elements = sample_elements();
+        let period = context.period_seconds(elements.semi_major_axis_km);
+        let expected =
+            std::f64::consts::TAU * (elements.semi_major_axis_km.powi(3) / context.gm).sqrt();
+        assert!((period - expected).abs() < 1e-9);
+    }
+
+    /// 二体解析解的能量守恒与近/远地点半径。
+    #[test]
+    fn two_body_energy_and_apsides_are_consistent() {
+        let context = SpaceContext::new().expect("空间上下文");
+        let elements = sample_elements();
+        let initial = context.j2000_state(&elements, 0.0);
+        let energy = norm(initial.velocity).powi(2) / 2.0 - context.gm / norm(initial.position);
+        assert!(
+            (norm(initial.position) - elements.semi_major_axis_km * (1.0 - elements.eccentricity))
+                .abs()
+                < 1e-6
+        );
+
+        for anomaly in [0.5, 1.0, 2.0, std::f64::consts::PI] {
+            let state = context.j2000_state(&elements, anomaly);
+            let current = norm(state.velocity).powi(2) / 2.0 - context.gm / norm(state.position);
+            assert!((current - energy).abs() < 1e-9, "能量不守恒：{current} vs {energy}");
+        }
+
+        let apogee = context.j2000_state(&elements, std::f64::consts::PI);
+        assert!(
+            (norm(apogee.position) - elements.semi_major_axis_km * (1.0 + elements.eccentricity))
+                .abs()
+                < 1e-6
+        );
+    }
+
+    /// J2000 → IAU_EARTH 输出仍应保持地固系半径量级（不出现帧错误导致的跳变）。
+    #[test]
+    fn j2000_to_iau_earth_is_sane() {
+        let context = SpaceContext::new().expect("空间上下文");
+        let elements = sample_elements();
+        let et = context
+            .epoch_to_et("2026-01-01T00:00:00Z")
+            .expect("ET 转换");
+        let state = context.state_at(&elements, et).expect("状态");
+        let radius = norm(state.ecef.position);
+        assert!((6_900.0..7_100.0).contains(&radius), "地固半径异常：{radius}");
+    }
+}

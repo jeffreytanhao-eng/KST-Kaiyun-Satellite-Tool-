@@ -26,6 +26,10 @@ pub struct Config {
     pub job_cleanup_interval_minutes: u64,
     /// 结果缓存有效期（小时），仅复用该时间窗口内、参数与场景内容完全一致的成功结果。
     pub job_cache_hours: i64,
+    /// 官方闰秒内核（LSK）路径；留空使用内置快照。
+    pub lsk_path: Option<String>,
+    /// IERS finals2000A 格式 EOP 路径；留空时按 UTC≈UT1 运行。
+    pub eop_path: Option<String>,
 }
 
 impl Config {
@@ -80,6 +84,8 @@ impl Config {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(24),
+            lsk_path: env::var("KST_LSK_PATH").ok().filter(|value| !value.trim().is_empty()),
+            eop_path: env::var("KST_EOP_PATH").ok().filter(|value| !value.trim().is_empty()),
         })
     }
 }

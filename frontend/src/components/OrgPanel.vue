@@ -16,6 +16,7 @@ import {
 } from '@/api/org'
 import { useAuthStore } from '@/stores/auth'
 import { useI18n } from '@/i18n'
+import { formatBeijingDateTime } from '@/utils/time'
 
 const props = defineProps<{ active?: boolean }>()
 
@@ -242,7 +243,7 @@ watch(() => props.active, (active) => {
       <div v-for="entry in audit" :key="entry.id" class="audit-item">
         <div class="audit-head">
           <span class="audit-action">{{ entry.action }}</span>
-          <span class="audit-time">{{ new Date(entry.created_at).toLocaleString() }}</span>
+          <span class="audit-time">{{ formatBeijingDateTime(entry.created_at) }}</span>
         </div>
         <div class="audit-meta">
           <span>{{ t('auditUser') }}: {{ entry.username || t('commentUnknown') }}</span>

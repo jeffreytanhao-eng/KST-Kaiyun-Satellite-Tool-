@@ -812,11 +812,16 @@ async fn job_report(
 
 fn access_csv(report: &AccessReport) -> String {
     let mut output = String::from(
-        "\u{feff}window,satellite,ground_station,constraints,sensor,min_elevation_deg,start_utc,end_utc,duration_seconds,max_elevation_deg\n",
+        "\u{feff}window,satellite,ground_station,constraints,sensor,min_elevation_deg,start_utc,end_utc,duration_seconds,max_elevation_deg,reference_frame,ut1_source\n",
     );
+    let ut1_source = report
+        .time_context
+        .as_ref()
+        .map(|context| context.ut1_source.as_str())
+        .unwrap_or("");
     for window in &report.windows {
         output.push_str(&format!(
-            "{},{},{},{},{},{:.2},{},{},{:.1},{:.3}\n",
+            "{},{},{},{},{},{:.2},{},{},{:.1},{:.3},{},{}\n",
             window.index,
             csv_field(&report.satellite_name),
             csv_field(&report.ground_station_name),
@@ -826,7 +831,9 @@ fn access_csv(report: &AccessReport) -> String {
             window.start_utc,
             window.end_utc,
             window.duration_seconds,
-            window.max_elevation_deg
+            window.max_elevation_deg,
+            csv_field(&report.reference_frame),
+            csv_field(ut1_source)
         ));
     }
     output
@@ -834,17 +841,24 @@ fn access_csv(report: &AccessReport) -> String {
 
 fn coverage_csv(report: &CoverageReport) -> String {
     let mut output = String::from(
-        "\u{feff}latitude_deg,longitude_deg,visible_seconds,access_count,max_elevation_deg,covered\n",
+        "\u{feff}latitude_deg,longitude_deg,visible_seconds,access_count,max_elevation_deg,covered,reference_frame,ut1_source\n",
     );
+    let ut1_source = report
+        .time_context
+        .as_ref()
+        .map(|context| context.ut1_source.as_str())
+        .unwrap_or("");
     for point in &report.points {
         output.push_str(&format!(
-            "{:.4},{:.4},{:.1},{},{:.3},{}\n",
+            "{:.4},{:.4},{:.1},{},{:.3},{},{},{}\n",
             point.latitude_deg,
             point.longitude_deg,
             point.visible_seconds,
             point.access_count,
             point.max_elevation_deg,
-            if point.covered { 1 } else { 0 }
+            if point.covered { 1 } else { 0 },
+            csv_field(&report.reference_frame),
+            csv_field(ut1_source)
         ));
     }
     output
@@ -871,11 +885,16 @@ fn environment_csv(report: &EnvironmentReport) -> String {
 
 fn compare_csv(report: &PropagationCompareReport) -> String {
     let mut output = String::from(
-        "\u{feff}t_seconds,sgp4_longitude_deg,sgp4_latitude_deg,sgp4_altitude_km,numerical_longitude_deg,numerical_latitude_deg,numerical_altitude_km,position_difference_km,velocity_difference_km_s\n",
+        "\u{feff}t_seconds,sgp4_longitude_deg,sgp4_latitude_deg,sgp4_altitude_km,numerical_longitude_deg,numerical_latitude_deg,numerical_altitude_km,position_difference_km,velocity_difference_km_s,reference_frame,ut1_source\n",
     );
+    let ut1_source = report
+        .time_context
+        .as_ref()
+        .map(|context| context.ut1_source.as_str())
+        .unwrap_or("");
     for sample in &report.samples {
         output.push_str(&format!(
-            "{:.1},{:.6},{:.6},{:.3},{:.6},{:.6},{:.3},{:.6},{:.9}\n",
+            "{:.1},{:.6},{:.6},{:.3},{:.6},{:.6},{:.3},{:.6},{:.9},{},{}\n",
             sample.t_seconds,
             sample.sgp4_longitude_deg,
             sample.sgp4_latitude_deg,
@@ -884,7 +903,9 @@ fn compare_csv(report: &PropagationCompareReport) -> String {
             sample.numerical_latitude_deg,
             sample.numerical_altitude_km,
             sample.position_difference_km,
-            sample.velocity_difference_km_s
+            sample.velocity_difference_km_s,
+            csv_field(&report.reference_frame),
+            csv_field(ut1_source)
         ));
     }
     output

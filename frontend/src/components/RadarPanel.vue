@@ -6,6 +6,7 @@ import { Download } from '@element-plus/icons-vue'
 import { downloadJobCsv, type RadarOptions, type RadarReport } from '@/api/jobs'
 import { useScenarioStore } from '@/stores/scenario'
 import { useI18n } from '@/i18n'
+import { formatBeijingDateTime } from '@/utils/time'
 
 const emit = defineEmits<{
   (event: 'show-radar', report: RadarReport | null): void
@@ -141,9 +142,7 @@ function formatDuration(seconds: number) {
   return `${total}s`
 }
 
-function formatUtcString(value: string) {
-  return value.replace('T', ' ').replace(/\.\d+Z$/, 'Z')
-}
+
 </script>
 
 <template>
@@ -285,8 +284,8 @@ function formatUtcString(value: string) {
 
     <el-table :data="report.windows" size="small" height="220" class="table">
       <el-table-column prop="index" :label="t('windowIndex')" width="48" />
-      <el-table-column :label="t('windowStart')" min-width="122">
-        <template #default="{ row }">{{ formatUtcString(row.start_utc) }}</template>
+      <el-table-column :label="t('windowStart')" min-width="150">
+        <template #default="{ row }">{{ formatBeijingDateTime(row.start_utc) }}</template>
       </el-table-column>
       <el-table-column :label="t('windowDuration')" width="76">
         <template #default="{ row }">{{ formatDuration(row.duration_seconds) }}</template>

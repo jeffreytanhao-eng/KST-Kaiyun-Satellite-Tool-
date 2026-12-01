@@ -45,6 +45,7 @@ export interface SatelliteTrack {
   satellite_id: string
   name: string
   color: string
+  reference_frame?: string
   samples: TrackSample[]
 }
 
@@ -85,10 +86,21 @@ export interface AttitudeTrack {
   samples: AttitudeSample[]
 }
 
+export interface TimeMetadata {
+  leap_second_source: string
+  eop_source: string | null
+  eop_loaded: boolean
+  polar_motion_applied?: boolean
+  ut1_source: string
+  note: string
+}
+
 export interface PropagationReport {
   start: string
   end: string
   step_seconds: number
+  reference_frame?: string
+  time_context?: TimeMetadata | null
   satellites: SatelliteTrack[]
   sensor_tracks: SensorTrack[]
   attitude_tracks: AttitudeTrack[]
@@ -122,6 +134,8 @@ export interface AccessReport {
   azimuth_max_deg: number | null
   sensor_id: string | null
   sensor_name: string | null
+  reference_frame?: string
+  time_context?: TimeMetadata | null
   windows: AccessWindow[]
 }
 
@@ -169,6 +183,8 @@ export interface CoverageReport {
   total_visible_seconds: number
   satellite_stats: CoverageSatelliteStat[]
   points: CoveragePoint[]
+  reference_frame?: string
+  time_context?: TimeMetadata | null
 }
 
 export interface CompareSample {
@@ -214,6 +230,8 @@ export interface PropagationCompareReport {
   sgp4_track: SatelliteTrack
   numerical_track: SatelliteTrack
   samples: CompareSample[]
+  reference_frame?: string
+  time_context?: TimeMetadata | null
 }
 
 export type AntennaPattern = 'omni' | 'cosine'

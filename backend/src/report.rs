@@ -601,6 +601,8 @@ pub fn generate(data: &ScenarioData, request: &ReportRequest) -> Result<ReportDo
     let generated_at = format_utc(Utc::now());
     let start_text = format_utc(start);
     let end_text = format_utc(end);
+    let time_metadata = crate::time::shared().metadata();
+    let frame_summary = "SGP4：ITRF/PEF（TEME→GMST82 + 可选极移，基于 UT1）；初步数值传播：IAU_EARTH（J2000 积分）";
 
     let stats = ReportStats {
         satellite_count: satellites.len(),
@@ -619,8 +621,12 @@ pub fn generate(data: &ScenarioData, request: &ReportRequest) -> Result<ReportDo
     let mut markdown = String::new();
     markdown.push_str(&format!("# {title}\n\n"));
     markdown.push_str(&format!(
-        "> 生成时间：{generated_at}  \n> 分析区间：{start_text} ~ {end_text}  \n> 采样步长：{} s\n\n",
+        "> 生成时间：{generated_at}  \n> 分析区间：{start_text} ~ {end_text}  \n> 采样步长：{} s  \n> 参考系：{frame_summary}\n\n",
         request.step_seconds
+    ));
+    markdown.push_str(&format!(
+        "> 时间上下文：{}  \n> 说明：{}\n\n",
+        time_metadata.ut1_source, time_metadata.note
     ));
     markdown.push_str("## 1. 场景摘要\n\n");
     markdown.push_str(&format!(
@@ -725,6 +731,13 @@ pub fn generate(data: &ScenarioData, request: &ReportRequest) -> Result<ReportDo
     }
 
     markdown.push_str("## 6. 说明\n\n");
+    markdown.push_str(&format!(
+        "- 参考系：{frame_summary}；两套地固实现不可混用为同一坐标真值。\n"
+    ));
+    markdown.push_str(&format!(
+        "- 时间上下文：{}。{}\n",
+        time_metadata.ut1_source, time_metadata.note
+    ));
     markdown.push_str("- 本报告所有轨道、Access、覆盖、链路与雷达计算均由 Rust 后端完成。\n");
     markdown.push_str("- 覆盖统计中，平均重访为同一网格点相邻 Access 窗口间隙的均值；最大间隙为分析窗口内最坏值。\n");
     markdown.push_str("- Markdown 中的图表占位说明请使用 HTML 版本查看内联 SVG 图表。\n");
@@ -785,11 +798,17 @@ pub fn generate(data: &ScenarioData, request: &ReportRequest) -> Result<ReportDo
     html.push_str("</style></head><body><div class=\"page\">");
     html.push_str(&format!("<h1>{}</h1>", escape_html(&title)));
     html.push_str(&format!(
-        "<div class=\"meta\">生成时间：{} ｜ 分析区间：{} ~ {} ｜ 步长：{} s</div>",
+        "<div class=\"meta\">生成时间：{} ｜ 分析区间：{} ~ {} ｜ 步长：{} s ｜ 参考系：{}</div>",
         escape_html(&generated_at),
         escape_html(&start_text),
         escape_html(&end_text),
-        request.step_seconds
+        request.step_seconds,
+        escape_html(frame_summary)
+    ));
+    html.push_str(&format!(
+        "<div class=\"note\">时间上下文：{}。{}</div>",
+        escape_html(&time_metadata.ut1_source),
+        escape_html(&time_metadata.note)
     ));
     html.push_str("<div class=\"cards\">");
     html.push_str(&format!(

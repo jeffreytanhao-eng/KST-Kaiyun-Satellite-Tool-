@@ -14,6 +14,7 @@ import {
 } from '@/api/jobs'
 import { useScenarioStore } from '@/stores/scenario'
 import { useI18n } from '@/i18n'
+import { formatBeijingDateTime } from '@/utils/time'
 
 const props = defineProps<{ active?: boolean }>()
 
@@ -200,7 +201,7 @@ watch(scenarioId, load)
         <el-tag v-if="job.cached" size="small" type="success" effect="dark" :title="t('taskCachedHint')">
           {{ t('taskCached') }}
         </el-tag>
-        <span class="task-time">{{ new Date(job.created_at).toLocaleString() }}</span>
+        <span class="task-time">{{ formatBeijingDateTime(job.created_at) }}</span>
       </div>
 
       <div class="task-progress">
