@@ -101,7 +101,9 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     scene.globe.enableLighting = false
     scene.globe.showGroundAtmosphere = true
     scene.globe.maximumScreenSpaceError = 2
-    scene.globe.depthTestAgainstTerrain = false
+    // 保留地球深度缓冲，使背面站点、卫星、轨道与传感器视场被地球正确遮挡；
+    // 否则地球背面对象会透过球体显示，视场与地面交线也会随视角漂移。
+    scene.globe.depthTestAgainstTerrain = true
     if (scene.skyAtmosphere) scene.skyAtmosphere.show = true
     scene.screenSpaceCameraController.enableCollisionDetection = true
     scene.screenSpaceCameraController.minimumZoomDistance = 500_000
@@ -216,8 +218,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           pixelSize: 9,
           color: color.withAlpha(0.95),
           outlineColor: Cesium.Color.fromCssColorString('#04060b'),
-          outlineWidth: 2,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY
+          outlineWidth: 2
         },
         label: {
           text: station.name,
@@ -226,8 +227,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           showBackground: true,
           backgroundColor: Cesium.Color.fromCssColorString('rgba(6, 12, 22, 0.78)'),
           backgroundPadding: new Cesium.Cartesian2(7, 3),
-          pixelOffset: new Cesium.Cartesian2(0, 18),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY
+          pixelOffset: new Cesium.Cartesian2(0, 18)
         }
       })
       stationEntities.set(station.id, entity)
@@ -287,8 +287,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           pixelSize: 9,
           color,
           outlineColor: Cesium.Color.WHITE.withAlpha(0.9),
-          outlineWidth: 1.5,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY
+          outlineWidth: 1.5
         },
         label: {
           text: satellite.name,
@@ -297,8 +296,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           showBackground: true,
           backgroundColor: Cesium.Color.fromCssColorString('rgba(6, 12, 22, 0.78)'),
           backgroundPadding: new Cesium.Cartesian2(8, 3),
-          pixelOffset: new Cesium.Cartesian2(0, -22),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY
+          pixelOffset: new Cesium.Cartesian2(0, -22)
         }
       })
 
