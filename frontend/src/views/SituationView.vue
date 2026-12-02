@@ -4875,3 +4875,58 @@ function formatDuration(seconds: number) {
   }
 }
 </style>
+
+<!-- 三维地球 HTML 标签层：由 useCesiumViewer 动态创建，不能用 scoped 样式 -->
+<style lang="scss">
+.kst-map-label-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.kst-map-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  will-change: transform;
+
+  &.is-visible {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+
+.kst-map-label__leader {
+  flex: none;
+  width: 14px;
+  height: 1px;
+  margin-left: 6px;
+  background: var(--kst-label-accent, #7fd8ff);
+  opacity: 0.65;
+}
+
+.kst-map-label__body {
+  flex: none;
+  padding: 3px 8px 3px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-left: 2px solid var(--kst-label-accent, #7fd8ff);
+  border-radius: 4px;
+  background: rgba(7, 13, 22, 0.86);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  color: #f2f7ff;
+  font: 12px/1.35 "Microsoft YaHei", "Segoe UI", sans-serif;
+  white-space: nowrap;
+}
+
+.kst-map-label--satellite .kst-map-label__body {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+</style>

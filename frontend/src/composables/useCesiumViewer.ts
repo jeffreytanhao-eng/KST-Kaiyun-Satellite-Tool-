@@ -75,6 +75,17 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
   let radarTimeOffset = 0
   let radarEntities: Cesium.Entity[] = []
   let radarLine: Cesium.Entity | null = null
+
+  /** HTML 叠加标签：替代 Cesium label，缩放时不会被深度裁切，也不会被点图元遮挡。 */
+  interface OverlayLabel {
+    element: HTMLDivElement
+    anchor: Cesium.Cartesian3
+    enabled: boolean
+  }
+  const overlayLabels = new Map<string, OverlayLabel>()
+  let overlayRoot: HTMLDivElement | null = null
+  let detachLabelUpdater: (() => void) | null = null
+
   async function init() {
     if (!host.value) return
 
@@ -114,8 +125,87 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       destination: Cesium.Cartesian3.fromDegrees(110, 20, 20_000_000)
     })
 
+    // 标签层独立于 WebGL 画布，每帧投影更新，避免 Cesium label 在缩放时被裁切。
+    overlayRoot = document.createElement('div')
+    overlayRoot.className = 'kst-map-label-layer'
+    host.value.appendChild(overlayRoot)
+    detachLabelUpdater = scene.postRender.addEventListener(updateOverlayLabels)
+
     await addOfflineImagery(instance)
     ready.value = true
+  }
+
+  /**
+   * 每帧计算站点/卫星标签的屏幕位置并做地球遮挡判断。
+   * 背面或被地球挡住的标签隐藏，正面的标签始终位于点图元之上。
+   */
+  function updateOverlayLabels() {
+    const instance = viewer.value
+    if (!instance || instance.isDestroyed() || !overlayRoot) return
+    const scene = instance.scene
+    const width = scene.canvas.clientWidth
+    const height = scene.canvas.clientHeight
+    if (width === 0 || height === 0) {
+      for (const label of overlayLabels.values()) {
+        label.element.classList.remove('is-visible')
+      }
+      return
+    }
+
+    // 相机移动后必须重建遮挡体，才能得到当前视角下的可见性。
+    const occluder = new Cesium.EllipsoidalOccluder(
+      Cesium.Ellipsoid.WGS84,
+      scene.camera.positionWC
+    )
+    for (const label of overlayLabels.values()) {
+      if (!label.enabled || !occluder.isPointVisible(label.anchor)) {
+        label.element.classList.remove('is-visible')
+        continue
+      }
+      const pixel = Cesium.SceneTransforms.worldToWindowCoordinates(scene, label.anchor)
+      if (
+        !pixel ||
+        pixel.x < -100 ||
+        pixel.x > width + 100 ||
+        pixel.y < -50 ||
+        pixel.y > height + 50
+      ) {
+        label.element.classList.remove('is-visible')
+        continue
+      }
+      label.element.style.transform = `translate3d(${Math.round(pixel.x)}px, ${Math.round(
+        pixel.y
+      )}px, 0) translateY(-50%)`
+      label.element.classList.add('is-visible')
+    }
+  }
+
+  /** 创建单个 HTML 标签：左侧短引线 + 深色胶囊文字，避免标签边缘盖住站点圆球。 */
+  function createOverlayLabel(
+    id: string,
+    name: string,
+    colorCss: string,
+    enabled: boolean,
+    kind: 'station' | 'satellite',
+    anchor: Cesium.Cartesian3
+  ) {
+    if (!overlayRoot) return
+    const element = document.createElement('div')
+    element.className = `kst-map-label kst-map-label--${kind}`
+    element.style.setProperty('--kst-label-accent', colorCss)
+    const leader = document.createElement('span')
+    leader.className = 'kst-map-label__leader'
+    const body = document.createElement('span')
+    body.className = 'kst-map-label__body'
+    body.textContent = name
+    element.append(leader, body)
+    overlayRoot.appendChild(element)
+    overlayLabels.set(id, { element, anchor, enabled })
+  }
+
+  function clearOverlayLabels() {
+    for (const label of overlayLabels.values()) label.element.remove()
+    overlayLabels.clear()
   }
 
   async function addOfflineImagery(instance: Cesium.Viewer) {
@@ -163,6 +253,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     radarReport = null
     radarEntities = []
     radarLine = null
+    clearOverlayLabels()
   }
 
   /**
@@ -173,6 +264,8 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     for (const station of data.ground_stations) {
       const entity = stationEntities.get(station.id)
       if (entity) entity.show = station.enabled
+      const label = overlayLabels.get(`gs-${station.id}`)
+      if (label) label.enabled = station.enabled
     }
 
     for (const satellite of data.satellites) {
@@ -182,6 +275,8 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       visual.entity.show = satellite.enabled && Boolean(visual.track)
       const orbit = viewer.value?.entities.getById(`orbit-${satellite.id}`)
       if (orbit) orbit.show = satellite.enabled
+      const label = overlayLabels.get(`sat-${satellite.id}`)
+      if (label) label.enabled = satellite.enabled && Boolean(visual.track)
     }
 
     const sensorEnabled = new Map(
@@ -219,18 +314,17 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           color: color.withAlpha(0.95),
           outlineColor: Cesium.Color.fromCssColorString('#04060b'),
           outlineWidth: 2
-        },
-        label: {
-          text: station.name,
-          font: '12px "Microsoft YaHei", "Segoe UI", sans-serif',
-          fillColor: Cesium.Color.WHITE,
-          showBackground: true,
-          backgroundColor: Cesium.Color.fromCssColorString('rgba(6, 12, 22, 0.78)'),
-          backgroundPadding: new Cesium.Cartesian2(7, 3),
-          pixelOffset: new Cesium.Cartesian2(0, 18)
         }
       })
       stationEntities.set(station.id, entity)
+      createOverlayLabel(
+        `gs-${station.id}`,
+        station.name,
+        station.color || '#ffd54f',
+        station.enabled,
+        'station',
+        position
+      )
       stations.set(station.id, {
         longitude: station.longitude_deg,
         latitude: station.latitude_deg,
@@ -288,19 +382,18 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           color,
           outlineColor: Cesium.Color.WHITE.withAlpha(0.9),
           outlineWidth: 1.5
-        },
-        label: {
-          text: satellite.name,
-          font: '13px "Microsoft YaHei", "Segoe UI", sans-serif',
-          fillColor: Cesium.Color.WHITE,
-          showBackground: true,
-          backgroundColor: Cesium.Color.fromCssColorString('rgba(6, 12, 22, 0.78)'),
-          backgroundPadding: new Cesium.Cartesian2(8, 3),
-          pixelOffset: new Cesium.Cartesian2(0, -22)
         }
       })
 
       satellites.set(satellite.id, { data: satellite, track, entity })
+      createOverlayLabel(
+        `sat-${satellite.id}`,
+        satellite.name,
+        satellite.color || fallbackColor(index),
+        satellite.enabled && Boolean(track),
+        'satellite',
+        position
+      )
     })
 
     for (const track of report?.attitude_tracks ?? []) {
@@ -367,6 +460,8 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           })
         )
       } else {
+        // 波束使用高饱和亮蓝，参考 STK 波束显示：亮蓝半透明锥体 + 亮边 + 贴地覆盖区。
+        const beamColor = Cesium.Color.fromCssColorString('#18b8ff')
         const length = track.max_range_km * 1000
         entities.push(
           instance.entities.add({
@@ -376,9 +471,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
               length,
               topRadius: length * Math.tan(Cesium.Math.toRadians(track.half_angle_deg)),
               bottomRadius: 0,
-              material: color.withAlpha(0.22),
-              outline: true,
-              outlineColor: color.withAlpha(0.55)
+              material: beamColor.withAlpha(0.32)
             }
           })
         )
@@ -389,9 +482,9 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             show: false,
             polyline: {
               positions: [] as Cesium.Cartesian3[],
-              width: 2,
+              width: 2.5,
               arcType: Cesium.ArcType.NONE,
-              material: color.withAlpha(0.9)
+              material: beamColor.withAlpha(0.95)
             }
           })
         )
@@ -404,9 +497,33 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
               width: 1.2,
               arcType: Cesium.ArcType.NONE,
               material: new Cesium.PolylineDashMaterialProperty({
-                color: color.withAlpha(0.85),
+                color: beamColor.withAlpha(0.9),
                 dashLength: 10
               })
+            }
+          })
+        )
+        // 波束与 WGS84 的交线：贴地覆盖区面 + 亮边，直观显示对地覆盖范围。
+        entities.push(
+          instance.entities.add({
+            id: `sensor-footprint-${track.sensor_id}`,
+            show: false,
+            polygon: {
+              hierarchy: new Cesium.PolygonHierarchy([]),
+              material: beamColor.withAlpha(0.24),
+              arcType: Cesium.ArcType.GEODESIC
+            }
+          })
+        )
+        entities.push(
+          instance.entities.add({
+            id: `sensor-footprint-edge-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: [] as Cesium.Cartesian3[],
+              width: 2,
+              arcType: Cesium.ArcType.NONE,
+              material: Cesium.Color.fromCssColorString('#8ff0ff').withAlpha(0.95)
             }
           })
         )
@@ -433,13 +550,15 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       if (!visual.track) continue
       const sample = sampleAt(visual.track.samples, tSeconds)
       if (!sample) continue
-      visual.entity.position = new Cesium.ConstantPositionProperty(
-        Cesium.Cartesian3.fromDegrees(
-          sample.longitude_deg,
-          sample.latitude_deg,
-          sample.altitude_km * 1000
-        )
+      const position = Cesium.Cartesian3.fromDegrees(
+        sample.longitude_deg,
+        sample.latitude_deg,
+        sample.altitude_km * 1000
       )
+      visual.entity.position = new Cesium.ConstantPositionProperty(position)
+      // 同步标签锚点，保证标签始终跟随卫星当前位置。
+      const label = overlayLabels.get(`sat-${visual.data.id}`)
+      if (label) label.anchor = position
     }
 
     updateSensors(tSeconds)
@@ -558,11 +677,21 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         }
       } else {
         const entity = visual.entities[0]
+        // 把锥体截到波束中心线与地面的交点，避免广角波束穿过地球内部。
+        let beamLength = length
+        const boresightHit = Cesium.IntersectionTests.rayEllipsoid(
+          new Cesium.Ray(apex, boresight),
+          Cesium.Ellipsoid.WGS84
+        )
+        if (boresightHit) {
+          const distance = boresightHit.start >= 0 ? boresightHit.start : boresightHit.stop
+          if (distance > 0) beamLength = Math.min(beamLength, distance)
+        }
         const center = Cesium.Cartesian3.add(
           apex,
           Cesium.Cartesian3.multiplyByScalar(
             boresight,
-            length / 2,
+            beamLength / 2,
             new Cesium.Cartesian3()
           ),
           new Cesium.Cartesian3()
@@ -571,15 +700,22 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         entity.orientation = new Cesium.ConstantProperty(
           quaternionFromFrame(frame)
         )
+        if (entity.cylinder) {
+          const topRadius =
+            beamLength * Math.tan(Cesium.Math.toRadians(visual.track.half_angle_deg))
+          entity.cylinder.length = new Cesium.ConstantProperty(beamLength)
+          entity.cylinder.topRadius = new Cesium.ConstantProperty(topRadius)
+        }
         entity.show = true
 
         // 锥底面轮廓与轴线：近距离观察时仍可辨认传感器视场。
         const farCenter = Cesium.Cartesian3.add(
           apex,
-          Cesium.Cartesian3.multiplyByScalar(boresight, length, new Cesium.Cartesian3()),
+          Cesium.Cartesian3.multiplyByScalar(boresight, beamLength, new Cesium.Cartesian3()),
           new Cesium.Cartesian3()
         )
-        const radius = length * Math.tan(Cesium.Math.toRadians(visual.track.half_angle_deg))
+        const radius =
+          beamLength * Math.tan(Cesium.Math.toRadians(visual.track.half_angle_deg))
         const segments = 48
         const rim: Cesium.Cartesian3[] = []
         for (let index = 0; index <= segments; index += 1) {
@@ -613,6 +749,36 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         if (axisEntity?.polyline) {
           axisEntity.polyline.positions = new Cesium.ConstantProperty([apex, farCenter])
           axisEntity.show = true
+        }
+
+        // 贴地覆盖区：波束与 WGS84 的交线形成的亮蓝覆盖轮廓。
+        const footprint = visual.entities[3]
+        const footprintEdge = visual.entities[4]
+        const footprintPoints = traceGroundFootprint(
+          apex,
+          boresight,
+          right,
+          up,
+          visual.track.half_angle_deg,
+          length
+        )
+        if (footprintPoints) {
+          if (footprint?.polygon) {
+            footprint.polygon.hierarchy = new Cesium.ConstantProperty(
+              new Cesium.PolygonHierarchy(footprintPoints)
+            )
+            footprint.show = true
+          }
+          if (footprintEdge?.polyline) {
+            footprintEdge.polyline.positions = new Cesium.ConstantProperty([
+              ...footprintPoints,
+              footprintPoints[0]
+            ])
+            footprintEdge.show = true
+          }
+        } else {
+          if (footprint) footprint.show = false
+          if (footprintEdge) footprintEdge.show = false
         }
       }
     }
@@ -1203,6 +1369,15 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
   }
 
   function destroy() {
+    if (detachLabelUpdater) {
+      detachLabelUpdater()
+      detachLabelUpdater = null
+    }
+    clearOverlayLabels()
+    if (overlayRoot) {
+      overlayRoot.remove()
+      overlayRoot = null
+    }
     if (viewer.value && !viewer.value.isDestroyed()) {
       viewer.value.destroy()
     }
@@ -1238,6 +1413,71 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
 function fallbackColor(index: number) {
   const palette = ['#4fc3f7', '#ffb74d', '#81c784', '#e57373', '#ba68c8', '#4db6ac']
   return palette[index % palette.length]
+}
+
+/**
+ * 计算圆锥波束与 WGS84 椭球的交线，得到贴地覆盖区轮廓。
+ * 任一边缘射线未命中地球或超出最大作用距离时返回 null，避免绘制错误的覆盖区。
+ */
+function traceGroundFootprint(
+  apex: Cesium.Cartesian3,
+  boresight: Cesium.Cartesian3,
+  right: Cesium.Cartesian3,
+  up: Cesium.Cartesian3,
+  halfAngleDeg: number,
+  maxRange: number
+): Cesium.Cartesian3[] | null {
+  const halfAngle = Cesium.Math.toRadians(halfAngleDeg)
+  const sinHalf = Math.sin(halfAngle)
+  const cosHalf = Math.cos(halfAngle)
+  const segments = 72
+  const points: Cesium.Cartesian3[] = []
+  for (let index = 0; index < segments; index += 1) {
+    const angle = (index / segments) * Cesium.Math.TWO_PI
+    const direction = Cesium.Cartesian3.normalize(
+      Cesium.Cartesian3.add(
+        Cesium.Cartesian3.multiplyByScalar(boresight, cosHalf, new Cesium.Cartesian3()),
+        Cesium.Cartesian3.add(
+          Cesium.Cartesian3.multiplyByScalar(
+            right,
+            Math.cos(angle) * sinHalf,
+            new Cesium.Cartesian3()
+          ),
+          Cesium.Cartesian3.multiplyByScalar(
+            up,
+            Math.sin(angle) * sinHalf,
+            new Cesium.Cartesian3()
+          ),
+          new Cesium.Cartesian3()
+        ),
+        new Cesium.Cartesian3()
+      ),
+      new Cesium.Cartesian3()
+    )
+    const hit = Cesium.IntersectionTests.rayEllipsoid(
+      new Cesium.Ray(apex, direction),
+      Cesium.Ellipsoid.WGS84
+    )
+    if (!hit) return null
+    const distance = hit.start >= 0 ? hit.start : hit.stop
+    if (!(distance > 0) || distance > maxRange) return null
+    const point = Cesium.Cartesian3.add(
+      apex,
+      Cesium.Cartesian3.multiplyByScalar(direction, distance, new Cesium.Cartesian3()),
+      new Cesium.Cartesian3()
+    )
+    // 稍微抬离椭球面，避免与地球表面深度冲突。
+    const cartographic = Cesium.Cartographic.fromCartesian(point)
+    cartographic.height += 800
+    points.push(
+      Cesium.Cartesian3.fromRadians(
+        cartographic.longitude,
+        cartographic.latitude,
+        cartographic.height
+      )
+    )
+  }
+  return points
 }
 
 /** 按时间线性插值轨迹采样点。 */
