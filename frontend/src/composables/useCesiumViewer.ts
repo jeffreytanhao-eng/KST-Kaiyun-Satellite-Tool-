@@ -32,6 +32,29 @@ interface SensorVisual {
   satelliteEnabled: boolean
   sensorEnabled: boolean
   entities: Cesium.Entity[]
+  beam: SensorBeamState
+}
+
+/**
+ * 传感器波束的逐帧几何缓存。
+ * 通过 CallbackProperty 让 Cesium 在每帧渲染时读取最新值，
+ * 避免每帧替换 ConstantProperty 触发异步几何重建，导致波束滞后于卫星。
+ */
+interface SensorBeamState {
+  /** 波束中心线长度（米）。 */
+  length: number
+  /** 矩形视场的 4 条棱边。 */
+  edges: Cesium.Cartesian3[][]
+  /** 矩形视场的远场四边形。 */
+  face: Cesium.Cartesian3[] | null
+  /** 圆锥底面轮廓。 */
+  rim: Cesium.Cartesian3[]
+  /** 圆锥中轴虚线。 */
+  axis: Cesium.Cartesian3[]
+  /** 贴地覆盖区轮廓（未命中地球时为 null）。 */
+  footprint: Cesium.Cartesian3[] | null
+  /** 贴地覆盖区闭合亮边。 */
+  footprintEdge: Cesium.Cartesian3[]
 }
 
 interface StationPosition {
@@ -431,6 +454,15 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       if (!sensor || !satellite) continue
       const color = Cesium.Color.fromCssColorString(track.color || fallbackColor(0))
       const entities: Cesium.Entity[] = []
+      const beam: SensorBeamState = {
+        length: track.max_range_km * 1000,
+        edges: [[], [], [], []],
+        face: null,
+        rim: [],
+        axis: [],
+        footprint: null,
+        footprintEdge: []
+      }
 
       if (track.shape === 'rectangular') {
         for (let index = 0; index < 4; index += 1) {
@@ -439,7 +471,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
               id: `sensor-edge-${track.sensor_id}-${index}`,
               show: false,
               polyline: {
-                positions: [] as Cesium.Cartesian3[],
+                positions: new Cesium.CallbackProperty(() => beam.edges[index], false),
                 width: 1.4,
                 arcType: Cesium.ArcType.NONE,
                 material: color.withAlpha(0.8)
@@ -452,24 +484,28 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             id: `sensor-face-${track.sensor_id}`,
             show: false,
             polygon: {
-              hierarchy: new Cesium.PolygonHierarchy([]),
-              material: color.withAlpha(0.16),
-              outline: true,
-              outlineColor: color.withAlpha(0.55)
+              hierarchy: new Cesium.CallbackProperty(
+                () => new Cesium.PolygonHierarchy(beam.face ?? []),
+                false
+              ),
+              material: color.withAlpha(0.16)
             }
           })
         )
       } else {
         // 波束使用高饱和亮蓝，参考 STK 波束显示：亮蓝半透明锥体 + 亮边 + 贴地覆盖区。
         const beamColor = Cesium.Color.fromCssColorString('#18b8ff')
-        const length = track.max_range_km * 1000
+        const halfAngle = Cesium.Math.toRadians(track.half_angle_deg)
         entities.push(
           instance.entities.add({
             id: `sensor-cone-${track.sensor_id}`,
             show: false,
             cylinder: {
-              length,
-              topRadius: length * Math.tan(Cesium.Math.toRadians(track.half_angle_deg)),
+              length: new Cesium.CallbackProperty(() => beam.length, false),
+              topRadius: new Cesium.CallbackProperty(
+                () => beam.length * Math.tan(halfAngle),
+                false
+              ),
               bottomRadius: 0,
               material: beamColor.withAlpha(0.32)
             }
@@ -481,7 +517,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             id: `sensor-rim-${track.sensor_id}`,
             show: false,
             polyline: {
-              positions: [] as Cesium.Cartesian3[],
+              positions: new Cesium.CallbackProperty(() => beam.rim, false),
               width: 2.5,
               arcType: Cesium.ArcType.NONE,
               material: beamColor.withAlpha(0.95)
@@ -493,7 +529,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             id: `sensor-axis-${track.sensor_id}`,
             show: false,
             polyline: {
-              positions: [] as Cesium.Cartesian3[],
+              positions: new Cesium.CallbackProperty(() => beam.axis, false),
               width: 1.2,
               arcType: Cesium.ArcType.NONE,
               material: new Cesium.PolylineDashMaterialProperty({
@@ -509,7 +545,10 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             id: `sensor-footprint-${track.sensor_id}`,
             show: false,
             polygon: {
-              hierarchy: new Cesium.PolygonHierarchy([]),
+              hierarchy: new Cesium.CallbackProperty(
+                () => new Cesium.PolygonHierarchy(beam.footprint ?? []),
+                false
+              ),
               material: beamColor.withAlpha(0.24),
               arcType: Cesium.ArcType.GEODESIC
             }
@@ -520,7 +559,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             id: `sensor-footprint-edge-${track.sensor_id}`,
             show: false,
             polyline: {
-              positions: [] as Cesium.Cartesian3[],
+              positions: new Cesium.CallbackProperty(() => beam.footprintEdge, false),
               width: 2,
               arcType: Cesium.ArcType.NONE,
               material: Cesium.Color.fromCssColorString('#8ff0ff').withAlpha(0.95)
@@ -533,7 +572,8 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         track,
         satelliteEnabled: satellite.data.enabled,
         sensorEnabled: sensor.enabled,
-        entities
+        entities,
+        beam
       })
     }
 
@@ -663,18 +703,15 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         })
 
         for (let index = 0; index < 4; index += 1) {
+          visual.beam.edges[index] = [apex, corners[index]]
+        }
+        visual.beam.face = corners
+        for (let index = 0; index < 4; index += 1) {
           const edge = visual.entities[index]
-          if (!edge.polyline) continue
-          edge.polyline.positions = new Cesium.ConstantProperty([apex, corners[index]])
-          edge.show = true
+          if (edge.polyline) edge.show = true
         }
         const face = visual.entities[4]
-        if (face.polygon) {
-          face.polygon.hierarchy = new Cesium.ConstantProperty(
-            new Cesium.PolygonHierarchy(corners)
-          )
-          face.show = true
-        }
+        if (face.polygon) face.show = true
       } else {
         const entity = visual.entities[0]
         // 把锥体截到波束中心线与地面的交点，避免广角波束穿过地球内部。
@@ -700,12 +737,8 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         entity.orientation = new Cesium.ConstantProperty(
           quaternionFromFrame(frame)
         )
-        if (entity.cylinder) {
-          const topRadius =
-            beamLength * Math.tan(Cesium.Math.toRadians(visual.track.half_angle_deg))
-          entity.cylinder.length = new Cesium.ConstantProperty(beamLength)
-          entity.cylinder.topRadius = new Cesium.ConstantProperty(topRadius)
-        }
+        // 长度与半径通过 CallbackProperty 每帧读取，避免异步重建几何造成波束滞后。
+        visual.beam.length = beamLength
         entity.show = true
 
         // 锥底面轮廓与轴线：近距离观察时仍可辨认传感器视场。
@@ -741,15 +774,11 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           )
         }
         const rimEntity = visual.entities[1]
-        if (rimEntity?.polyline) {
-          rimEntity.polyline.positions = new Cesium.ConstantProperty(rim)
-          rimEntity.show = true
-        }
+        visual.beam.rim = rim
+        if (rimEntity?.polyline) rimEntity.show = true
         const axisEntity = visual.entities[2]
-        if (axisEntity?.polyline) {
-          axisEntity.polyline.positions = new Cesium.ConstantProperty([apex, farCenter])
-          axisEntity.show = true
-        }
+        visual.beam.axis = [apex, farCenter]
+        if (axisEntity?.polyline) axisEntity.show = true
 
         // 贴地覆盖区：波束与 WGS84 的交线形成的亮蓝覆盖轮廓。
         const footprint = visual.entities[3]
@@ -762,24 +791,12 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           visual.track.half_angle_deg,
           length
         )
-        if (footprintPoints) {
-          if (footprint?.polygon) {
-            footprint.polygon.hierarchy = new Cesium.ConstantProperty(
-              new Cesium.PolygonHierarchy(footprintPoints)
-            )
-            footprint.show = true
-          }
-          if (footprintEdge?.polyline) {
-            footprintEdge.polyline.positions = new Cesium.ConstantProperty([
-              ...footprintPoints,
-              footprintPoints[0]
-            ])
-            footprintEdge.show = true
-          }
-        } else {
-          if (footprint) footprint.show = false
-          if (footprintEdge) footprintEdge.show = false
-        }
+        visual.beam.footprint = footprintPoints
+        visual.beam.footprintEdge = footprintPoints
+          ? [...footprintPoints, footprintPoints[0]]
+          : []
+        if (footprint) footprint.show = Boolean(footprintPoints)
+        if (footprintEdge) footprintEdge.show = Boolean(footprintPoints)
       }
     }
   }
