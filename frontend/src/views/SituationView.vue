@@ -16,7 +16,6 @@ import {
 import AiPanel from '@/components/AiPanel.vue'
 import CollabPanel from '@/components/CollabPanel.vue'
 import ConstellationPanel from '@/components/ConstellationPanel.vue'
-import CoveragePanel from '@/components/CoveragePanel.vue'
 import EnvironmentPanel from '@/components/EnvironmentPanel.vue'
 import OrgPanel from '@/components/OrgPanel.vue'
 import TaskPanel from '@/components/TaskPanel.vue'
@@ -33,7 +32,14 @@ import { useScenarioStore } from '@/stores/scenario'
 import { useI18n } from '@/i18n'
 import {
   fetchSpaceTrackTle,
+  type AccessDefinition,
+  type AccessLighting,
+  type AccessParticipant,
+  type AccessParticipantKind,
   type AttitudeMode,
+  type CoverageAsset,
+  type CoverageAssetKind,
+  type CoverageDefinition,
   type GroundStationObject,
   type PropagatorType,
   type SatelliteObject,
@@ -45,13 +51,16 @@ import {
 } from '@/api/scenarios'
 import {
   downloadJobCsv,
+  type AccessReport,
+  type CoveragePoint,
+  type CoverageRegion,
   type CoverageReport,
   type LinkBudgetReport,
   type RadarReport
 } from '@/api/jobs'
 import { formatBeijingDateTime } from '@/utils/time'
 
-type ObjectType = 'satellite' | 'station' | 'sensor'
+type ObjectType = 'satellite' | 'station' | 'sensor' | 'access' | 'coverage'
 interface Selection {
   type: ObjectType
   id: string
@@ -356,6 +365,20 @@ const selectedNorad = computed(() => selectedSatellite.value?.norad_id ?? '—')
 
 function onSelectObject(payload: Selection) {
   selection.value = payload
+  if (payload.type === 'access') {
+    store.clearCoverageReport()
+    loadAccessDefinition(payload.id)
+    activeTab.value = 'access'
+    return
+  }
+  if (payload.type === 'coverage') {
+    store.clearAccessReport()
+    loadCoverageDefinition(payload.id)
+    activeTab.value = 'coverage'
+    return
+  }
+  // 切到普通对象时，两组分析结果都按空态处理，避免残留上一对象的表 / 三维高亮。
+  store.clearCoverageReport()
   activeTab.value = 'props'
 }
 
@@ -440,6 +463,14 @@ async function onSaveObject() {
 }
 
 async function onToggleObject(payload: Selection & { enabled: boolean }) {
+  if (payload.type === 'access') {
+    await onToggleAccessDefinition(payload.id, payload.enabled)
+    return
+  }
+  if (payload.type === 'coverage') {
+    await onToggleCoverageDefinition(payload.id, payload.enabled)
+    return
+  }
   const data = scenario.value?.data
   if (!data) return
   const target =
@@ -471,6 +502,14 @@ async function onToggleObject(payload: Selection & { enabled: boolean }) {
 }
 
 async function onDeleteObject(payload: Selection) {
+  if (payload.type === 'access') {
+    await onDeleteAccessDefinition(payload.id)
+    return
+  }
+  if (payload.type === 'coverage') {
+    await onDeleteCoverageDefinition(payload.id)
+    return
+  }
   try {
     await ElMessageBox.confirm(t('confirmDeleteObject'), t('delete'), {
       type: 'warning'
@@ -480,7 +519,12 @@ async function onDeleteObject(payload: Selection) {
   }
   const data = cloneData()
   if (!data) return
+  // 记录被连带删除的对象，避免 Access 定义指向不存在的参与者。
+  const removed = new Set<string>([payload.id])
   if (payload.type === 'satellite') {
+    for (const sensor of data.sensors) {
+      if (sensor.satellite_id === payload.id) removed.add(sensor.id)
+    }
     data.satellites = data.satellites.filter((item) => item.id !== payload.id)
     data.sensors = data.sensors.filter((item) => item.satellite_id !== payload.id)
   } else if (payload.type === 'station') {
@@ -494,6 +538,13 @@ async function onDeleteObject(payload: Selection) {
   } else {
     data.sensors = data.sensors.filter((item) => item.id !== payload.id)
   }
+  data.access_definitions = (data.access_definitions ?? []).filter(
+    (definition) =>
+      !removed.has(definition.from.id) && !removed.has(definition.to.id)
+  )
+  data.coverage_definitions = (data.coverage_definitions ?? []).filter(
+    (definition) => !definition.assets.some((asset) => removed.has(asset.id))
+  )
   if (selection.value?.type === payload.type && selection.value.id === payload.id) {
     selection.value = null
   }
@@ -538,6 +589,14 @@ const addDialogTitle = computed(() => {
 })
 
 function openAddObject(type: ObjectType) {
+  if (type === 'access') {
+    newAccessDefinition()
+    return
+  }
+  if (type === 'coverage') {
+    newCoverageDefinition()
+    return
+  }
   if (type === 'sensor' && (scenario.value?.data.satellites.length ?? 0) === 0) {
     ElMessage.warning(t('sensorNoSatellite'))
     return
@@ -947,6 +1006,14 @@ watch(
 )
 
 watch(
+  () => store.coverageReport,
+  (report) => {
+    selectedCoveragePoint.value = null
+    cesium.showCoverage(report, coverageMetric.value)
+  }
+)
+
+watch(
   () => store.compareReport,
   (report) => cesium.showComparison(report)
 )
@@ -1025,55 +1092,163 @@ async function triggerPropagation() {
 
 /* ------------------------------ Access 分析 ------------------------------ */
 
+const accessDefinitions = computed<AccessDefinition[]>(
+  () => scenario.value?.data.access_definitions ?? []
+)
+
 const accessForm = reactive({
-  satelliteId: '',
-  stationId: '',
+  definitionId: '',
+  name: '',
+  fromKind: 'satellite' as AccessParticipantKind,
+  fromId: '',
+  toKind: 'ground_station' as AccessParticipantKind,
+  toId: '',
   start: new Date(),
   end: new Date(Date.now() + 12 * 3600 * 1000),
   stepSeconds: 30,
   minElevation: 5,
   azimuthMin: '',
   azimuthMax: '',
-  sensorId: ''
+  occludeEarth: true,
+  minRange: '',
+  maxRange: '',
+  lighting: 'none' as AccessLighting
 })
 
-const accessSensors = computed(() => {
+const accessKindOptions = computed(() => [
+  { value: 'satellite', label: t('participantSatellite') },
+  { value: 'ground_station', label: t('participantGroundStation') },
+  { value: 'sensor', label: t('participantSensor') }
+])
+
+function accessCandidates(kind: AccessParticipantKind) {
   const data = scenario.value?.data
-  if (!data || !accessForm.satelliteId) return []
-  return data.sensors.filter((sensor) => sensor.satellite_id === accessForm.satelliteId)
-})
+  if (!data) return [] as { id: string; name: string }[]
+  if (kind === 'satellite') {
+    return data.satellites.map((item) => ({ id: item.id, name: item.name }))
+  }
+  if (kind === 'ground_station') {
+    return data.ground_stations.map((item) => ({ id: item.id, name: item.name }))
+  }
+  return data.sensors.map((item) => ({ id: item.id, name: item.name }))
+}
+
+const accessFromOptions = computed(() => accessCandidates(accessForm.fromKind))
+const accessToOptions = computed(() => accessCandidates(accessForm.toKind))
+
+watch(
+  accessFromOptions,
+  (options) => {
+    if (!options.some((item) => item.id === accessForm.fromId)) {
+      accessForm.fromId = options[0]?.id ?? ''
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  accessToOptions,
+  (options) => {
+    if (!options.some((item) => item.id === accessForm.toId)) {
+      accessForm.toId = options[0]?.id ?? ''
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => accessForm.fromId,
+  () => syncMinElevation()
+)
+
+watch(
+  () => accessForm.toId,
+  () => syncMinElevation()
+)
 
 function syncAccessDefaults() {
   const data = scenario.value?.data
-  accessForm.satelliteId =
-    data?.satellites.find((item) => item.enabled)?.id ??
-    data?.satellites[0]?.id ??
-    ''
-  accessForm.stationId = data?.ground_stations[0]?.id ?? ''
+  accessForm.fromKind = 'satellite'
+  accessForm.fromId =
+    data?.satellites.find((item) => item.enabled)?.id ?? data?.satellites[0]?.id ?? ''
+  accessForm.toKind = 'ground_station'
+  accessForm.toId = data?.ground_stations[0]?.id ?? ''
   accessForm.start = new Date()
   accessForm.end = new Date(accessForm.start.getTime() + 12 * 3600 * 1000)
+  accessForm.stepSeconds = 30
   accessForm.azimuthMin = ''
   accessForm.azimuthMax = ''
-  accessForm.sensorId = ''
+  accessForm.occludeEarth = true
+  accessForm.minRange = ''
+  accessForm.maxRange = ''
+  accessForm.lighting = 'none'
   syncMinElevation()
 }
 
 function syncMinElevation() {
-  const station = scenario.value?.data.ground_stations.find(
-    (item) => item.id === accessForm.stationId
-  )
-  if (station) {
-    accessForm.minElevation = station.min_elevation_deg
+  const data = scenario.value?.data
+  if (!data) return
+  const stationId =
+    accessForm.fromKind === 'ground_station'
+      ? accessForm.fromId
+      : accessForm.toKind === 'ground_station'
+        ? accessForm.toId
+        : ''
+  const station = data.ground_stations.find((item) => item.id === stationId)
+  if (station) accessForm.minElevation = station.min_elevation_deg
+}
+
+function loadAccessDefinition(id: string) {
+  const definition = accessDefinitions.value.find((item) => item.id === id)
+  if (!definition) {
+    store.clearAccessReport()
+    return
+  }
+  accessForm.definitionId = definition.id
+  accessForm.name = definition.name
+  accessForm.fromKind = definition.from.kind
+  accessForm.fromId = definition.from.id
+  accessForm.toKind = definition.to.kind
+  accessForm.toId = definition.to.id
+  accessForm.start = new Date(definition.start)
+  accessForm.end = new Date(definition.end)
+  accessForm.stepSeconds = definition.step_seconds
+  accessForm.minElevation = definition.min_elevation_deg ?? 5
+  accessForm.azimuthMin =
+    definition.azimuth_min_deg != null ? String(definition.azimuth_min_deg) : ''
+  accessForm.azimuthMax =
+    definition.azimuth_max_deg != null ? String(definition.azimuth_max_deg) : ''
+  accessForm.occludeEarth = definition.occlude_earth
+  accessForm.minRange =
+    definition.min_range_km != null ? String(definition.min_range_km) : ''
+  accessForm.maxRange =
+    definition.max_range_km != null ? String(definition.max_range_km) : ''
+  accessForm.lighting = definition.lighting ?? 'none'
+  // 选中定义后只呈现该定义自己那一次成功结果；没有可恢复结果时保持空态。
+  if (definition.last_job_id) {
+    void store.restoreAccessReport(definition.last_job_id)
+  } else {
+    store.clearAccessReport()
   }
 }
 
-function syncAccessSensor() {
-  if (
-    accessForm.sensorId &&
-    !accessSensors.value.some((sensor) => sensor.id === accessForm.sensorId)
-  ) {
-    accessForm.sensorId = ''
+function onPickAccessDefinition(id: string) {
+  if (!id) {
+    accessForm.definitionId = ''
+    store.clearAccessReport()
+    return
   }
+  loadAccessDefinition(id)
+  selection.value = { type: 'access', id }
+}
+
+function newAccessDefinition() {
+  accessForm.definitionId = ''
+  accessForm.name = `${t('accessDefinitionDefaultName')} ${accessDefinitions.value.length + 1}`
+  syncAccessDefaults()
+  store.clearAccessReport()
+  activeTab.value = 'access'
+  selection.value = null
 }
 
 /** 解析可选的方位角输入：空为 null，非法为 undefined。 */
@@ -1085,10 +1260,135 @@ function parseOptionalAngle(value: string): number | null | undefined {
   return parsed
 }
 
+/** 解析可选的非负数值（斜距 km）。 */
+function parseOptionalNumber(value: string): number | null | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined
+  return parsed
+}
+
+function buildAccessParticipant(kind: AccessParticipantKind, id: string): AccessParticipant {
+  return { kind, id }
+}
+
+function buildAccessDefinition(): AccessDefinition | null {
+  if (!accessForm.name.trim()) {
+    ElMessage.warning(t('accessNameRequired'))
+    return null
+  }
+  if (!accessForm.fromId || !accessForm.toId) {
+    ElMessage.warning(t('accessParticipantRequired'))
+    return null
+  }
+  const azimuthMin = parseOptionalAngle(accessForm.azimuthMin)
+  const azimuthMax = parseOptionalAngle(accessForm.azimuthMax)
+  if (azimuthMin === undefined || azimuthMax === undefined) {
+    ElMessage.warning(t('accessAzimuthInvalid'))
+    return null
+  }
+  if ((azimuthMin == null) !== (azimuthMax == null)) {
+    ElMessage.warning(t('accessAzimuthIncomplete'))
+    return null
+  }
+  const minRange = parseOptionalNumber(accessForm.minRange)
+  const maxRange = parseOptionalNumber(accessForm.maxRange)
+  if (minRange === undefined || maxRange === undefined) {
+    ElMessage.warning(t('accessRangeInvalid'))
+    return null
+  }
+  if (minRange != null && maxRange != null && minRange >= maxRange) {
+    ElMessage.warning(t('accessRangeOrder'))
+    return null
+  }
+  if (accessForm.end.getTime() <= accessForm.start.getTime()) {
+    ElMessage.warning(t('accessWindowInvalid'))
+    return null
+  }
+  return {
+    id: accessForm.definitionId || createId('access'),
+    name: accessForm.name.trim(),
+    enabled: true,
+    color: '#66bb6a',
+    from: buildAccessParticipant(accessForm.fromKind, accessForm.fromId),
+    to: buildAccessParticipant(accessForm.toKind, accessForm.toId),
+    start: accessForm.start.toISOString(),
+    end: accessForm.end.toISOString(),
+    step_seconds: accessForm.stepSeconds,
+    min_elevation_deg: accessForm.minElevation,
+    azimuth_min_deg: azimuthMin,
+    azimuth_max_deg: azimuthMax,
+    occlude_earth: accessForm.occludeEarth,
+    min_range_km: minRange,
+    max_range_km: maxRange,
+    lighting: accessForm.lighting,
+    last_job_id: accessForm.definitionId
+      ? accessDefinitions.value.find((item) => item.id === accessForm.definitionId)
+          ?.last_job_id ?? null
+      : null
+  }
+}
+
+function createId(prefix: string) {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  if (uuid) return `${prefix}-${uuid}`
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+}
+
+async function onSaveAccessDefinition() {
+  const definition = buildAccessDefinition()
+  if (!definition) return
+  try {
+    await store.saveAccessDefinition(definition)
+    accessForm.definitionId = definition.id
+    selection.value = { type: 'access', id: definition.id }
+    ElMessage.success(t('objectSaved'))
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function onDeleteAccessDefinition(id: string) {
+  try {
+    await ElMessageBox.confirm(t('confirmDeleteObject'), t('delete'), { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await store.deleteAccessDefinition(id)
+    if (accessForm.definitionId === id) {
+      accessForm.definitionId = ''
+      accessForm.name = ''
+      store.clearAccessReport()
+    }
+    if (selection.value?.type === 'access' && selection.value.id === id) {
+      selection.value = null
+    }
+    ElMessage.success(t('objectDeleted'))
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function onToggleAccessDefinition(id: string, enabled: boolean) {
+  const definition = accessDefinitions.value.find((item) => item.id === id)
+  if (!definition) return
+  try {
+    await store.saveAccessDefinition({ ...definition, enabled })
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
 async function onComputeAccess() {
   if (!scenario.value) return
-  if (!accessForm.satelliteId || !accessForm.stationId) {
-    ElMessage.warning(t('noSatellites'))
+  if (!accessForm.fromId || !accessForm.toId) {
+    ElMessage.warning(t('accessParticipantRequired'))
+    return
+  }
+  if (accessForm.fromKind === accessForm.toKind && accessForm.fromId === accessForm.toId) {
+    ElMessage.warning(t('accessSameObject'))
     return
   }
   const azimuthMin = parseOptionalAngle(accessForm.azimuthMin)
@@ -1101,20 +1401,46 @@ async function onComputeAccess() {
     ElMessage.warning(t('accessAzimuthIncomplete'))
     return
   }
+  const minRange = parseOptionalNumber(accessForm.minRange)
+  const maxRange = parseOptionalNumber(accessForm.maxRange)
+  if (minRange === undefined || maxRange === undefined) {
+    ElMessage.warning(t('accessRangeInvalid'))
+    return
+  }
+  if (minRange != null && maxRange != null && minRange >= maxRange) {
+    ElMessage.warning(t('accessRangeOrder'))
+    return
+  }
+  const hasStation =
+    accessForm.fromKind === 'ground_station' || accessForm.toKind === 'ground_station'
   try {
     const report = await store.runAccess({
-      satelliteId: accessForm.satelliteId,
-      stationId: accessForm.stationId,
+      from: buildAccessParticipant(accessForm.fromKind, accessForm.fromId),
+      to: buildAccessParticipant(accessForm.toKind, accessForm.toId),
       start: accessForm.start,
       end: accessForm.end,
       stepSeconds: accessForm.stepSeconds,
-      minElevationDeg: accessForm.minElevation,
-      azimuthMinDeg: azimuthMin,
-      azimuthMaxDeg: azimuthMax,
-      sensorId: accessForm.sensorId || null
+      minElevationDeg: hasStation ? accessForm.minElevation : null,
+      azimuthMinDeg: hasStation ? azimuthMin : null,
+      azimuthMaxDeg: hasStation ? azimuthMax : null,
+      minRangeKm: minRange,
+      maxRangeKm: maxRange,
+      lighting: accessForm.lighting,
+      occludeEarth: accessForm.occludeEarth
     })
     if (report) {
       ElMessage.success(`${t('accessResult')}: ${report.window_count}`)
+      if (accessForm.definitionId) {
+        const definition = accessDefinitions.value.find(
+          (item) => item.id === accessForm.definitionId
+        )
+        if (definition) {
+          await store.saveAccessDefinition({
+            ...definition,
+            last_job_id: accessJob.value?.id ?? null
+          })
+        }
+      }
     }
   } catch (error) {
     ElMessage.error(`${t('accessFailed')}: ${errorText(error)}`)
@@ -1131,13 +1457,154 @@ function constraintLabel(constraint: string) {
       return t('constraintOcclusion')
     case 'sensor_fov':
       return t('constraintSensor')
+    case 'range_limit':
+      return t('constraintRange')
+    case 'sun_lighting':
+      return t('constraintLighting')
     default:
       return constraint
   }
 }
 
+/** 结果曲线：斜距与仰角，均由后端采样提供。 */
+const accessCurve = computed(() => {
+  const report = accessReport.value
+  if (!report || !report.samples || report.samples.length < 2) return null
+  const samples = report.samples
+  // 采样点 t_seconds 相对整个分析区间；横轴必须用分析跨度，不能用窗口时长之和。
+  const span = Math.max(
+    (new Date(report.end).getTime() - new Date(report.start).getTime()) / 1000,
+    1
+  )
+  let rangeMin = Number.POSITIVE_INFINITY
+  let rangeMax = Number.NEGATIVE_INFINITY
+  let elevationMin = Number.POSITIVE_INFINITY
+  let elevationMax = Number.NEGATIVE_INFINITY
+  const hasElevation = samples.some((sample) => sample.elevation_deg != null)
+  for (const sample of samples) {
+    rangeMin = Math.min(rangeMin, sample.range_km)
+    rangeMax = Math.max(rangeMax, sample.range_km)
+    if (sample.elevation_deg != null) {
+      elevationMin = Math.min(elevationMin, sample.elevation_deg)
+      elevationMax = Math.max(elevationMax, sample.elevation_deg)
+    }
+  }
+  const rangeSpan = Math.max(rangeMax - rangeMin, 1e-6)
+  const elevationSpan = Math.max(elevationMax - elevationMin, 1e-6)
+  const point = (x: number, y: number) => `${x.toFixed(2)},${y.toFixed(2)}`
+  const rangePath: string[] = []
+  const elevationPath: string[] = []
+  for (const sample of samples) {
+    const x = Math.min(Math.max(sample.t_seconds / span, 0), 1) * 100
+    rangePath.push(point(x, (1 - (sample.range_km - rangeMin) / rangeSpan) * 100))
+    if (hasElevation && sample.elevation_deg != null) {
+      elevationPath.push(
+        point(x, (1 - (sample.elevation_deg - elevationMin) / elevationSpan) * 100)
+      )
+    }
+  }
+  return {
+    rangePath: rangePath.join(' '),
+    elevationPath: elevationPath.join(' '),
+    hasElevation,
+    rangeMin,
+    rangeMax
+  }
+})
+
+/** 时间线窗口色块：映射到传播回放的起止时间。 */
+const accessWindowBands = computed(() => {
+  const report = accessReport.value
+  const current = playback.value
+  if (!report || !current || !report.windows.length) return []
+  const playbackStart = new Date(current.start).getTime()
+  const duration = playbackDuration.value
+  if (duration <= 0) return []
+  const accessStart = new Date(report.start).getTime()
+  return report.windows
+    .map((window) => {
+      const start = (accessStart + window.start_seconds * 1000 - playbackStart) / 1000
+      const end = start + window.duration_seconds
+      const left = Math.max(0, (start / duration) * 100)
+      const right = Math.min(100, (end / duration) * 100)
+      if (right <= left) return null
+      const startMs = accessStart + window.start_seconds * 1000
+      return {
+        index: window.index,
+        left,
+        right,
+        startSeconds: Math.max(start, 0),
+        active: playhead.value >= start && playhead.value <= end,
+        title: `${t('timelineAccessBand')} #${window.index} ${formatBeijingDateTime(startMs)} - ${formatBeijingDateTime(startMs + window.duration_seconds * 1000)}（UTC+08:00）`
+      }
+    })
+    .filter((item): item is NonNullable<typeof item> => item != null)
+})
+
+/** 把分析报告的窗口映射为回放时间线色块（时间坐标同为北京时间展示）。 */
+function reportWindowBands(
+  windows: { index: number; start_seconds: number; duration_seconds: number }[],
+  reportStart: string,
+  label: string
+) {
+  const current = playback.value
+  if (!current || windows.length === 0) return []
+  const duration = playbackDuration.value
+  if (duration <= 0) return []
+  const playbackStart = new Date(current.start).getTime()
+  const analysisStart = new Date(reportStart).getTime()
+  return windows
+    .map((window) => {
+      const start = (analysisStart + window.start_seconds * 1000 - playbackStart) / 1000
+      const end = start + window.duration_seconds
+      const left = Math.max(0, (start / duration) * 100)
+      const right = Math.min(100, (end / duration) * 100)
+      if (right <= left) return null
+      const startMs = analysisStart + window.start_seconds * 1000
+      return {
+        index: window.index,
+        left,
+        right,
+        startSeconds: Math.max(start, 0),
+        active: playhead.value >= start && playhead.value <= end,
+        title: `${label} #${window.index} ${formatBeijingDateTime(startMs)} - ${formatBeijingDateTime(startMs + window.duration_seconds * 1000)}（UTC+08:00） · ${t('timelineSourceNote')}`
+      }
+    })
+    .filter((item): item is NonNullable<typeof item> => item != null)
+}
+
+// 链路 / 雷达窗口只在各自页签出现，切到 Access、覆盖或其他对象时自动消失，
+// 避免误认为它们属于 Access / 覆盖结果。
+const linkWindowBands = computed(() => {
+  const report = store.linkReport
+  if (!report || activeTab.value !== 'link') return []
+  return reportWindowBands(report.windows, report.start, t('timelineLinkBand'))
+})
+
+const radarWindowBands = computed(() => {
+  const report = store.radarReport
+  if (!report || activeTab.value !== 'radar') return []
+  return reportWindowBands(report.windows, report.start, t('timelineRadarBand'))
+})
+
+const bandLegend = computed(() => {
+  const parts: string[] = []
+  if (accessWindowBands.value.length) parts.push(t('timelineAccessBand'))
+  if (linkWindowBands.value.length) parts.push(t('timelineLinkBand'))
+  if (radarWindowBands.value.length) parts.push(t('timelineRadarBand'))
+  return parts.join(' · ')
+})
+
+function seekAccessWindow(startSeconds: number) {
+  playhead.value = Math.min(Math.max(startSeconds, 0), playbackDuration.value)
+}
+
+function accessParticipantLabel(report: AccessReport) {
+  return `${report.from_name} → ${report.to_name}`
+}
+
 function onShowCoverage(report: CoverageReport | null) {
-  cesium.showCoverage(report)
+  cesium.showCoverage(report, coverageMetric.value)
 }
 
 async function onExportCsv() {
@@ -1149,6 +1616,463 @@ async function onExportCsv() {
     ElMessage.error(errorText(error))
   }
 }
+
+/* ------------------------------ 覆盖分析 ------------------------------ */
+
+const MAX_COVERAGE_POINTS = 5000
+const COVERAGE_ASSET_SATELLITE: CoverageAssetKind = 'satellite'
+const COVERAGE_ASSET_SENSOR: CoverageAssetKind = 'sensor'
+
+const coverageDefinitions = computed<CoverageDefinition[]>(
+  () => scenario.value?.data.coverage_definitions ?? []
+)
+const coverageJob = computed(() => store.coverageJob)
+
+type CoverageMetric = 'visible' | 'revisit' | 'n_fold'
+
+const coverageMetric = ref<CoverageMetric>('visible')
+const selectedCoveragePoint = ref<CoveragePoint | null>(null)
+
+// 切换指标只重着色，不重新计算；图例与三维共用同一归一化上限。
+watch(coverageMetric, (metric) => {
+  cesium.showCoverage(coverage.value, metric)
+})
+
+const coverageForm = reactive({
+  definitionId: '',
+  name: '',
+  enabled: true,
+  color: '#4dd0e1',
+  minLatitude: -30,
+  maxLatitude: 30,
+  minLongitude: -40,
+  maxLongitude: 40,
+  gridStep: 5,
+  assetKeys: [] as string[],
+  start: new Date(),
+  end: new Date(Date.now() + 6 * 3600 * 1000),
+  stepSeconds: 60,
+  minElevation: 5,
+  occludeEarth: true,
+  minRange: '',
+  maxRange: '',
+  lighting: 'none' as AccessLighting,
+  nFold: 2
+})
+
+function coverageAssetKey(asset: CoverageAsset) {
+  return `${asset.kind}:${asset.id}`
+}
+
+function parseCoverageAssetKey(key: string): CoverageAsset {
+  const index = key.indexOf(':')
+  return {
+    kind: key.slice(0, index) as CoverageAssetKind,
+    id: key.slice(index + 1)
+  }
+}
+
+/** 资产候选：卫星本体与卫星上的传感器；未启用项置灰但保留展示。 */
+const coverageAssetOptions = computed(() => {
+  const data = scenario.value?.data
+  if (!data) return [] as Array<{ key: string; label: string; disabled: boolean }>
+  const options: Array<{ key: string; label: string; disabled: boolean }> = []
+  for (const satellite of data.satellites) {
+    options.push({
+      key: `${COVERAGE_ASSET_SATELLITE}:${satellite.id}`,
+      label: satellite.name,
+      disabled: !satellite.enabled
+    })
+  }
+  for (const sensor of data.sensors) {
+    const host = data.satellites.find((item) => item.id === sensor.satellite_id)
+    options.push({
+      key: `${COVERAGE_ASSET_SENSOR}:${sensor.id}`,
+      label: `${sensor.name} · ${host?.name ?? '—'}`,
+      disabled: !sensor.enabled || !host?.enabled
+    })
+  }
+  return options
+})
+
+/** 后端网格上限的前端预估：仅用于提前提示，最终以后端校验为准。 */const coveragePointEstimate = computed(() => {
+  const latSpan = coverageForm.maxLatitude - coverageForm.minLatitude
+  const lonSpan = coverageForm.maxLongitude - coverageForm.minLongitude
+  if (
+    !Number.isFinite(latSpan) ||
+    !Number.isFinite(lonSpan) ||
+    latSpan < 0 ||
+    lonSpan < 0 ||
+    coverageForm.gridStep <= 0
+  ) {
+    return 0
+  }
+  return (
+    (Math.ceil(latSpan / coverageForm.gridStep) + 1) *
+    (Math.ceil(lonSpan / coverageForm.gridStep) + 1)
+  )
+})
+
+// 资产数量减少时把 N 拉回合法范围，避免保存/计算时才发现参数冲突。
+watch(
+  () => coverageForm.assetKeys.length,
+  (count) => {
+    if (count > 0 && coverageForm.nFold > count) coverageForm.nFold = count
+  }
+)
+
+function syncCoverageDefaults() {
+  const data = scenario.value?.data
+  const start = new Date()
+  coverageForm.definitionId = ''
+  coverageForm.name = `${t('coverageDefinitionDefaultName')} ${coverageDefinitions.value.length + 1}`
+  coverageForm.enabled = true
+  coverageForm.color = '#4dd0e1'
+  coverageForm.minLatitude = -30
+  coverageForm.maxLatitude = 30
+  coverageForm.minLongitude = -40
+  coverageForm.maxLongitude = 40
+  coverageForm.gridStep = 5
+  coverageForm.assetKeys = (data?.satellites ?? [])
+    .filter((satellite) => satellite.enabled)
+    .map((satellite) => `${COVERAGE_ASSET_SATELLITE}:${satellite.id}`)
+  coverageForm.start = start
+  coverageForm.end = new Date(start.getTime() + 6 * 3600 * 1000)
+  coverageForm.stepSeconds = 60
+  coverageForm.minElevation = 5
+  coverageForm.occludeEarth = true
+  coverageForm.minRange = ''
+  coverageForm.maxRange = ''
+  coverageForm.lighting = 'none'
+  coverageForm.nFold = coverageForm.assetKeys.length >= 2 ? 2 : 1
+  selectedCoveragePoint.value = null
+}
+
+function loadCoverageDefinition(id: string) {
+  const definition = coverageDefinitions.value.find((item) => item.id === id)
+  if (!definition) {
+    store.clearCoverageReport()
+    return
+  }
+  coverageForm.definitionId = definition.id
+  coverageForm.name = definition.name
+  coverageForm.enabled = definition.enabled
+  coverageForm.color = definition.color || '#4dd0e1'
+  coverageForm.minLatitude = definition.region.min_latitude_deg
+  coverageForm.maxLatitude = definition.region.max_latitude_deg
+  coverageForm.minLongitude = definition.region.min_longitude_deg
+  coverageForm.maxLongitude = definition.region.max_longitude_deg
+  coverageForm.gridStep = definition.grid_step_deg
+  coverageForm.assetKeys = definition.assets.map(coverageAssetKey)
+  coverageForm.start = new Date(definition.start)
+  coverageForm.end = new Date(definition.end)
+  coverageForm.stepSeconds = definition.step_seconds
+  coverageForm.minElevation = definition.min_elevation_deg ?? 5
+  coverageForm.occludeEarth = definition.occlude_earth
+  coverageForm.minRange =
+    definition.min_range_km != null ? String(definition.min_range_km) : ''
+  coverageForm.maxRange =
+    definition.max_range_km != null ? String(definition.max_range_km) : ''
+  coverageForm.lighting = definition.lighting ?? 'none'
+  coverageForm.nFold = definition.n_fold
+  selectedCoveragePoint.value = null
+  // 与 Access 一致：有历史任务则恢复该定义自己的结果，否则回到空态。
+  if (definition.last_job_id) {
+    void store.restoreCoverageReport(definition.last_job_id)
+  } else {
+    store.clearCoverageReport()
+  }
+}
+
+function onPickCoverageDefinition(id: string) {
+  if (!id) {
+    coverageForm.definitionId = ''
+    store.clearCoverageReport()
+    return
+  }
+  loadCoverageDefinition(id)
+  selection.value = { type: 'coverage', id }
+}
+
+function newCoverageDefinition() {
+  coverageForm.definitionId = ''
+  syncCoverageDefaults()
+  coverageForm.name = `${t('coverageDefinitionDefaultName')} ${coverageDefinitions.value.length + 1}`
+  store.clearCoverageReport()
+  activeTab.value = 'coverage'
+  selection.value = null
+}
+
+function buildCoverageDefinition(): CoverageDefinition | null {
+  if (!coverageForm.name.trim()) {
+    ElMessage.warning(t('coverageNameRequired'))
+    return null
+  }
+  const { minLatitude, maxLatitude, minLongitude, maxLongitude } = coverageForm
+  if (
+    !Number.isFinite(minLatitude) ||
+    !Number.isFinite(maxLatitude) ||
+    !Number.isFinite(minLongitude) ||
+    !Number.isFinite(maxLongitude) ||
+    minLatitude < -90 ||
+    maxLatitude > 90 ||
+    minLongitude < -180 ||
+    maxLongitude > 180 ||
+    minLatitude >= maxLatitude ||
+    minLongitude >= maxLongitude
+  ) {
+    ElMessage.warning(t('coverageRegionInvalid'))
+    return null
+  }
+  if (coverageForm.end.getTime() <= coverageForm.start.getTime()) {
+    ElMessage.warning(t('accessWindowInvalid'))
+    return null
+  }
+  const assets = coverageForm.assetKeys.map(parseCoverageAssetKey)
+  if (assets.length === 0) {
+    ElMessage.warning(t('coverageAssetsRequired'))
+    return null
+  }
+  if (coverageForm.nFold < 1 || coverageForm.nFold > assets.length) {
+    ElMessage.warning(t('coverageFoldInvalid'))
+    return null
+  }
+  const minRange = parseOptionalNumber(coverageForm.minRange)
+  const maxRange = parseOptionalNumber(coverageForm.maxRange)
+  if (minRange === undefined || maxRange === undefined) {
+    ElMessage.warning(t('accessRangeInvalid'))
+    return null
+  }
+  if (minRange != null && maxRange != null && minRange >= maxRange) {
+    ElMessage.warning(t('accessRangeOrder'))
+    return null
+  }
+  if (coveragePointEstimate.value > MAX_COVERAGE_POINTS) {
+    ElMessage.warning(
+      t('coveragePointLimit')
+        .replace('{count}', String(coveragePointEstimate.value))
+        .replace('{limit}', String(MAX_COVERAGE_POINTS))
+    )
+    return null
+  }
+  return {
+    id: coverageForm.definitionId || createId('coverage'),
+    name: coverageForm.name.trim(),
+    enabled: coverageForm.enabled,
+    color: coverageForm.color,
+    region: {
+      min_latitude_deg: minLatitude,
+      max_latitude_deg: maxLatitude,
+      min_longitude_deg: minLongitude,
+      max_longitude_deg: maxLongitude
+    },
+    grid_step_deg: coverageForm.gridStep,
+    assets,
+    start: coverageForm.start.toISOString(),
+    end: coverageForm.end.toISOString(),
+    step_seconds: coverageForm.stepSeconds,
+    min_elevation_deg: coverageForm.minElevation,
+    occlude_earth: coverageForm.occludeEarth,
+    min_range_km: minRange,
+    max_range_km: maxRange,
+    lighting: coverageForm.lighting,
+    n_fold: coverageForm.nFold,
+    last_job_id:
+      coverageDefinitions.value.find((item) => item.id === coverageForm.definitionId)
+        ?.last_job_id ?? null
+  }
+}
+
+async function onSaveCoverageDefinition() {
+  const definition = buildCoverageDefinition()
+  if (!definition) return
+  try {
+    await store.saveCoverageDefinition(definition)
+    coverageForm.definitionId = definition.id
+    selection.value = { type: 'coverage', id: definition.id }
+    ElMessage.success(t('objectSaved'))
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function onDeleteCoverageDefinition(id: string) {
+  try {
+    await ElMessageBox.confirm(t('confirmDeleteObject'), t('delete'), { type: 'warning' })
+  } catch {
+    return
+  }
+  try {
+    await store.deleteCoverageDefinition(id)
+    if (coverageForm.definitionId === id) {
+      coverageForm.definitionId = ''
+      coverageForm.name = ''
+      store.clearCoverageReport()
+    }
+    if (selection.value?.type === 'coverage' && selection.value.id === id) {
+      selection.value = null
+    }
+    ElMessage.success(t('objectDeleted'))
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function onToggleCoverageDefinition(id: string, enabled: boolean) {
+  const definition = coverageDefinitions.value.find((item) => item.id === id)
+  if (!definition) return
+  try {
+    await store.saveCoverageDefinition({ ...definition, enabled })
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function onComputeCoverage() {
+  if (!scenario.value) return
+  const definition = buildCoverageDefinition()
+  if (!definition) return
+  try {
+    // 先保存定义，任务结果才能按 last_job_id 恢复；未命名的新定义也会自动落盘。
+    await store.saveCoverageDefinition(definition)
+    coverageForm.definitionId = definition.id
+    selection.value = { type: 'coverage', id: definition.id }
+    const report = await store.runCoverage({ coverageDefinitionId: definition.id })
+    if (report) {
+      ElMessage.success(
+        `${t('coverageResult')}: ${(report.coverage_ratio * 100).toFixed(1)}%`
+      )
+      const saved = coverageDefinitions.value.find((item) => item.id === definition.id)
+      if (saved) {
+        await store.saveCoverageDefinition({
+          ...saved,
+          last_job_id: store.coverageJob?.id ?? null
+        })
+      }
+    }
+  } catch (error) {
+    ElMessage.error(`${t('coverageFailed')}: ${errorText(error)}`)
+  }
+}
+
+async function onExportCoverageCsv() {
+  const job = coverageJob.value
+  if (!job) return
+  try {
+    await downloadJobCsv(job.id, `coverage-${job.id.slice(0, 8)}.csv`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+function coverageMetricValue(point: CoveragePoint) {
+  if (coverageMetric.value === 'revisit') return point.max_revisit_seconds
+  if (coverageMetric.value === 'n_fold') return point.n_fold_seconds
+  return point.visible_seconds
+}
+
+/** 结果表按当前指标降序，最多展示 200 行，避免整网格渲染拖慢面板。 */
+const coverageTablePoints = computed(() => {
+  const report = coverage.value
+  if (!report) return []
+  return [...report.points]
+    .filter((point) => point.covered || point.n_fold_covered)
+    .sort((left, right) => coverageMetricValue(right) - coverageMetricValue(left))
+    .slice(0, 200)
+})
+
+/** 三维图例：与 Cesium 着色共用同一指标与归一化上限。 */
+const coverageLegend = computed(() => {
+  const report = coverage.value
+  if (!report) return null
+  let maximum = 0
+  for (const point of report.points) {
+    if (!point.covered) continue
+    maximum = Math.max(maximum, coverageMetricValue(point))
+  }
+  const label =
+    coverageMetric.value === 'revisit'
+      ? t('coverageMetricRevisit')
+      : coverageMetric.value === 'n_fold'
+        ? t('coverageMetricNFold')
+        : t('coverageMetricVisible')
+  return { label, max: formatDuration(maximum) }
+})
+
+const coverageCurve = computed(() => {
+  const report = coverage.value
+  if (!report || report.curve.length < 2) return null
+  const span = Math.max(
+    (new Date(report.end).getTime() - new Date(report.start).getTime()) / 1000,
+    1
+  )
+  const points = report.curve.map((sample) => {
+    const x = Math.min(Math.max(sample.t_seconds / span, 0), 1) * 100
+    const y = (1 - Math.min(Math.max(sample.coverage_ratio, 0), 1)) * 100
+    return `${x.toFixed(2)},${y.toFixed(2)}`
+  })
+  return {
+    line: points.join(' '),
+    area: `0,100 ${points.join(' ')} 100,100`
+  }
+})
+
+function onSelectCoveragePoint(row: CoveragePoint) {
+  selectedCoveragePoint.value = row
+}
+
+function coverageRowClass({ row }: { row: CoveragePoint }) {
+  return selectedCoveragePoint.value === row ? 'active-row' : ''
+}
+
+/** 选中网格点的可见区间映射到回放时间线。 */
+const coverageIntervalBands = computed(() => {
+  const point = selectedCoveragePoint.value
+  const report = coverage.value
+  const current = playback.value
+  if (!point || !report || !current || point.intervals.length === 0) return []
+  const playbackStart = new Date(current.start).getTime()
+  const duration = playbackDuration.value
+  if (duration <= 0) return []
+  const analysisStart = new Date(report.start).getTime()
+  return point.intervals
+    .map((interval, index) => {
+      const start =
+        (analysisStart + interval.start_seconds * 1000 - playbackStart) / 1000
+      const end = (analysisStart + interval.end_seconds * 1000 - playbackStart) / 1000
+      const left = Math.max(0, (start / duration) * 100)
+      const right = Math.min(100, (end / duration) * 100)
+      if (right <= left) return null
+      return { index, left, right, startSeconds: Math.max(start, 0) }
+    })
+    .filter((item): item is NonNullable<typeof item> => item != null)
+})
+
+/** 覆盖分析窗在回放时间线上的位置。 */
+const coverageAnalysisBand = computed(() => {
+  const report = coverage.value
+  const current = playback.value
+  if (!report || !current) return null
+  const duration = playbackDuration.value
+  if (duration <= 0) return null
+  const playbackStart = new Date(current.start).getTime()
+  const start = (new Date(report.start).getTime() - playbackStart) / 1000
+  const end = (new Date(report.end).getTime() - playbackStart) / 1000
+  const left = Math.max(0, (start / duration) * 100)
+  const right = Math.min(100, (end / duration) * 100)
+  if (right <= left) return null
+  return { left, right }
+})
+
+function seekCoverageInterval(startSeconds: number) {
+  playhead.value = Math.min(Math.max(startSeconds, 0), playbackDuration.value)
+}
+
+const coverageConstraintLabels = computed(() => {
+  const report = coverage.value
+  if (!report) return [] as string[]
+  return report.constraints.map((constraint) => constraintLabel(constraint))
+})
 
 /* ------------------------------ 生命周期 ------------------------------ */
 
@@ -1186,7 +2110,14 @@ watch(
       cesium.clearCoverage()
       cesium.clearRadar()
       cesium.renderScenario(
-        { satellites: [], ground_stations: [], sensors: [], constellations: [] },
+        {
+          satellites: [],
+          ground_stations: [],
+          sensors: [],
+          access_definitions: [],
+          coverage_definitions: [],
+          constellations: []
+        },
         null
       )
       return
@@ -1199,6 +2130,7 @@ watch(
       cesium.clearCoverage()
       cesium.clearRadar()
       syncAccessDefaults()
+      syncCoverageDefaults()
     }
 
     const signature = propagationSignature(current.data)
@@ -1366,6 +2298,8 @@ function formatDuration(seconds: number) {
           :satellites="scenario?.data.satellites ?? []"
           :stations="scenario?.data.ground_stations ?? []"
           :sensors="scenario?.data.sensors ?? []"
+          :access-definitions="scenario?.data.access_definitions ?? []"
+          :coverage-definitions="scenario?.data.coverage_definitions ?? []"
           :selected="selection"
           @select="onSelectObject"
           @add="openAddObject"
@@ -1402,6 +2336,15 @@ function formatDuration(seconds: number) {
           <!-- 三维视图常驻挂载，切换时仅显示/隐藏，避免重建 Cesium Viewer。 -->
           <div v-show="viewMode === '3d'" ref="viewerHost" class="cesium-host" />
           <div v-if="viewMode === '3d'" class="viewport-tip">{{ t('viewportTip') }}</div>
+          <div v-if="viewMode === '3d' && coverageLegend" class="coverage-legend">
+            <div class="legend-title">{{ t('coverageLegend') }} · {{ coverageLegend.label }}</div>
+            <div class="legend-bar" />
+            <div class="legend-scale">
+              <span>0</span>
+              <span>{{ coverageLegend.max }}</span>
+            </div>
+            <div class="legend-note">{{ t('coverageLegendNote') }}</div>
+          </div>
 
           <div v-if="viewMode === 'table'" class="result-view">
             <div class="result-head">
@@ -1520,11 +2463,20 @@ function formatDuration(seconds: number) {
                     <b>{{ coverage.covered_points }} / {{ coverage.total_points }}</b>
                   </div>
                   <div class="stat">
-                    <span>{{ t('maxVisible') }}</span>
-                    <b>{{ formatDuration(coverage.max_visible_seconds) }}</b>
+                    <span>{{ t('coverageMeanRevisit') }}</span>
+                    <b>{{ formatDuration(coverage.mean_revisit_seconds) }}</b>
+                  </div>
+                  <div class="stat">
+                    <span>{{ t('coverageMaxRevisit') }}</span>
+                    <b>{{ formatDuration(coverage.max_revisit_seconds) }}</b>
+                  </div>
+                  <div class="stat">
+                    <span>{{ t('coverageNFoldRatio').replace('{n}', String(coverage.n_fold)) }}</span>
+                    <b>{{ (coverage.n_fold_coverage_ratio * 100).toFixed(1) }}%</b>
                   </div>
                 </div>
                 <div class="coverage-meta">
+                  <div class="hint-line">{{ t('coverageCaliberNote') }}</div>
                   <div class="hint-line">{{ t('frameNote') }}：{{ coverage.reference_frame || frameLabel }}</div>
                   <div class="hint-line">{{ t('viewportTip') }}</div>
                 </div>
@@ -1892,35 +2844,74 @@ function formatDuration(seconds: number) {
 
           <el-tab-pane :label="t('tabAccess')" name="access">
             <div class="section-title">{{ t('accessAnalysis') }}</div>
+            <div class="access-def-bar">
+              <el-select
+                v-model="accessForm.definitionId"
+                clearable
+                :placeholder="t('accessDefinitionPlaceholder')"
+                size="small"
+                class="access-def-select"
+                @change="onPickAccessDefinition"
+              >
+                <el-option
+                  v-for="definition in accessDefinitions"
+                  :key="definition.id"
+                  :label="definition.name"
+                  :value="definition.id"
+                />
+              </el-select>
+              <el-button size="small" :icon="Plus" @click="newAccessDefinition">
+                {{ t('new') }}
+              </el-button>
+            </div>
             <el-form label-position="top" size="small" class="form">
-              <el-form-item :label="t('accessSatellite')">
-                <el-select
-                  v-model="accessForm.satelliteId"
-                  style="width: 100%"
-                  @change="syncAccessSensor"
-                >
-                  <el-option
-                    v-for="satellite in scenario?.data.satellites ?? []"
-                    :key="satellite.id"
-                    :label="satellite.name"
-                    :value="satellite.id"
-                  />
-                </el-select>
+              <el-form-item :label="t('accessName')">
+                <el-input v-model="accessForm.name" :placeholder="t('accessNamePlaceholder')" />
               </el-form-item>
-              <el-form-item :label="t('accessStation')">
-                <el-select
-                  v-model="accessForm.stationId"
-                  style="width: 100%"
-                  @change="syncMinElevation"
-                >
-                  <el-option
-                    v-for="station in scenario?.data.ground_stations ?? []"
-                    :key="station.id"
-                    :label="station.name"
-                    :value="station.id"
-                  />
-                </el-select>
-              </el-form-item>
+              <div class="grid2">
+                <el-form-item :label="t('accessFrom')">
+                  <el-select v-model="accessForm.fromKind" style="width: 100%">
+                    <el-option
+                      v-for="option in accessKindOptions"
+                      :key="option.value"
+                      :label="option.label"
+                      :value="option.value"
+                    />
+                  </el-select>
+                </el-form-item>
+                <el-form-item :label="t('accessParticipant')">
+                  <el-select v-model="accessForm.fromId" style="width: 100%">
+                    <el-option
+                      v-for="item in accessFromOptions"
+                      :key="item.id"
+                      :label="item.name"
+                      :value="item.id"
+                    />
+                  </el-select>
+                </el-form-item>
+              </div>
+              <div class="grid2">
+                <el-form-item :label="t('accessTo')">
+                  <el-select v-model="accessForm.toKind" style="width: 100%">
+                    <el-option
+                      v-for="option in accessKindOptions"
+                      :key="option.value"
+                      :label="option.label"
+                      :value="option.value"
+                    />
+                  </el-select>
+                </el-form-item>
+                <el-form-item :label="t('accessParticipant')">
+                  <el-select v-model="accessForm.toId" style="width: 100%">
+                    <el-option
+                      v-for="item in accessToOptions"
+                      :key="item.id"
+                      :label="item.name"
+                      :value="item.id"
+                    />
+                  </el-select>
+                </el-form-item>
+              </div>
               <el-form-item :label="t('accessStart')">
                 <el-date-picker
                   v-model="accessForm.start"
@@ -1954,25 +2945,13 @@ function formatDuration(seconds: number) {
                   :max="90"
                   :precision="2"
                   :step="0.5"
+                  :disabled="
+                    accessForm.fromKind !== 'ground_station' &&
+                    accessForm.toKind !== 'ground_station'
+                  "
                   controls-position="right"
                   style="width: 100%"
                 />
-              </el-form-item>
-              <el-form-item :label="t('accessSensor')">
-                <el-select
-                  v-model="accessForm.sensorId"
-                  clearable
-                  :placeholder="t('accessSensorNone')"
-                  style="width: 100%"
-                >
-                  <el-option :label="t('accessSensorNone')" value="" />
-                  <el-option
-                    v-for="sensor in accessSensors"
-                    :key="sensor.id"
-                    :label="sensor.name"
-                    :value="sensor.id"
-                  />
-                </el-select>
               </el-form-item>
               <div class="grid2">
                 <el-form-item :label="t('accessAzimuthMin')">
@@ -1983,16 +2962,48 @@ function formatDuration(seconds: number) {
                 </el-form-item>
               </div>
               <div class="hint-line">{{ t('accessAzimuthHint') }}</div>
+              <div class="grid2">
+                <el-form-item :label="t('accessMinRange')">
+                  <el-input v-model="accessForm.minRange" placeholder="—" />
+                </el-form-item>
+                <el-form-item :label="t('accessMaxRange')">
+                  <el-input v-model="accessForm.maxRange" placeholder="—" />
+                </el-form-item>
+              </div>
+              <el-form-item :label="t('accessLighting')">
+                <el-select v-model="accessForm.lighting" style="width: 100%">
+                  <el-option :label="t('lightingNone')" value="none" />
+                  <el-option :label="t('lightingSunlight')" value="sunlight" />
+                  <el-option :label="t('lightingUmbra')" value="umbra" />
+                </el-select>
+              </el-form-item>
+              <el-form-item :label="t('accessOcclusion')">
+                <el-switch v-model="accessForm.occludeEarth" />
+                <span class="hint-inline">{{ t('accessOcclusionHint') }}</span>
+              </el-form-item>
             </el-form>
-            <el-button
-              type="primary"
-              size="small"
-              class="full"
-              :loading="store.accessBusy"
-              @click="onComputeAccess"
-            >
-              {{ store.accessBusy ? t('computingAccess') : t('computeAccess') }}
-            </el-button>
+            <div class="access-actions">
+              <el-button
+                type="primary"
+                size="small"
+                :loading="store.accessBusy"
+                @click="onComputeAccess"
+              >
+                {{ store.accessBusy ? t('computingAccess') : t('computeAccess') }}
+              </el-button>
+              <el-button size="small" :loading="store.saving" @click="onSaveAccessDefinition">
+                {{ t('save') }}
+              </el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :disabled="!accessForm.definitionId"
+                @click="onDeleteAccessDefinition(accessForm.definitionId)"
+              >
+                {{ t('delete') }}
+              </el-button>
+            </div>
 
             <el-alert
               v-if="accessJob?.status === 'failed'"
@@ -2004,6 +3015,7 @@ function formatDuration(seconds: number) {
 
             <template v-if="accessReport">
               <div class="section-title">{{ t('accessResult') }}</div>
+              <div class="access-participants">{{ accessParticipantLabel(accessReport) }}</div>
               <div class="stats">
                 <div class="stat">
                   <span>{{ t('windowCount') }}</span>
@@ -2029,6 +3041,23 @@ function formatDuration(seconds: number) {
                 >
                   {{ constraintLabel(constraint) }}
                 </el-tag>
+              </div>
+
+              <div v-if="accessCurve" class="access-curve">
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <polyline class="curve-range" :points="accessCurve.rangePath" />
+                  <polyline
+                    v-if="accessCurve.hasElevation"
+                    class="curve-elevation"
+                    :points="accessCurve.elevationPath"
+                  />
+                </svg>
+                <div class="curve-legend">
+                  <span class="legend-range">{{ t('accessCurveRange') }}</span>
+                  <span v-if="accessCurve.hasElevation" class="legend-elevation">
+                    {{ t('accessCurveElevation') }}
+                  </span>
+                </div>
               </div>
 
               <el-table
@@ -2058,6 +3087,11 @@ function formatDuration(seconds: number) {
                     {{ row.max_elevation_deg.toFixed(1) }}°
                   </template>
                 </el-table-column>
+                <el-table-column :label="t('windowRange')" width="110">
+                  <template #default="{ row }">
+                    {{ row.min_range_km.toFixed(0) }}–{{ row.max_range_km.toFixed(0) }} km
+                  </template>
+                </el-table-column>
               </el-table>
 
               <el-button size="small" :icon="Download" class="full" @click="onExportCsv">
@@ -2068,7 +3102,361 @@ function formatDuration(seconds: number) {
           </el-tab-pane>
 
           <el-tab-pane :label="t('tabCoverage')" name="coverage">
-            <CoveragePanel @show-coverage="onShowCoverage" />
+            <div class="section-title">{{ t('coverageAnalysis') }}</div>
+            <div class="access-def-bar">
+              <el-select
+                v-model="coverageForm.definitionId"
+                clearable
+                :placeholder="t('coverageDefinitionPlaceholder')"
+                size="small"
+                class="access-def-select"
+                @change="onPickCoverageDefinition"
+              >
+                <el-option
+                  v-for="definition in coverageDefinitions"
+                  :key="definition.id"
+                  :label="definition.name"
+                  :value="definition.id"
+                />
+              </el-select>
+              <el-button size="small" :icon="Plus" @click="newCoverageDefinition">
+                {{ t('new') }}
+              </el-button>
+            </div>
+            <el-form label-position="top" size="small" class="form">
+              <el-form-item :label="t('coverageName')">
+                <el-input
+                  v-model="coverageForm.name"
+                  :placeholder="t('coverageNamePlaceholder')"
+                />
+              </el-form-item>
+              <el-form-item :label="t('coverageAssets')">
+                <el-select
+                  v-model="coverageForm.assetKeys"
+                  multiple
+                  collapse-tags
+                  collapse-tags-tooltip
+                  :placeholder="t('coverageAssetsPlaceholder')"
+                  style="width: 100%"
+                >
+                  <el-option
+                    v-for="option in coverageAssetOptions"
+                    :key="option.key"
+                    :label="option.label"
+                    :value="option.key"
+                    :disabled="option.disabled"
+                  />
+                </el-select>
+              </el-form-item>
+              <div class="hint-line">{{ t('coverageAssetHint') }}</div>
+              <div class="grid2">
+                <el-form-item :label="t('coverageMinLat')">
+                  <el-input-number
+                    v-model="coverageForm.minLatitude"
+                    :min="-90"
+                    :max="90"
+                    :precision="2"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('coverageMaxLat')">
+                  <el-input-number
+                    v-model="coverageForm.maxLatitude"
+                    :min="-90"
+                    :max="90"
+                    :precision="2"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('coverageMinLon')">
+                  <el-input-number
+                    v-model="coverageForm.minLongitude"
+                    :min="-180"
+                    :max="180"
+                    :precision="2"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('coverageMaxLon')">
+                  <el-input-number
+                    v-model="coverageForm.maxLongitude"
+                    :min="-180"
+                    :max="180"
+                    :precision="2"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+              </div>
+              <div class="grid2">
+                <el-form-item :label="t('coverageGridStep')">
+                  <el-input-number
+                    v-model="coverageForm.gridStep"
+                    :min="0.1"
+                    :max="30"
+                    :step="1"
+                    :precision="1"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('coveragePointCount')">
+                  <el-input
+                    :model-value="`${coveragePointEstimate} / ${MAX_COVERAGE_POINTS}`"
+                    readonly
+                  />
+                </el-form-item>
+              </div>
+              <div
+                class="hint-line"
+                :class="{ 'over-limit': coveragePointEstimate > MAX_COVERAGE_POINTS }"
+              >
+                {{ t('coveragePointHint') }}
+              </div>
+              <el-form-item :label="t('accessStart')">
+                <el-date-picker
+                  v-model="coverageForm.start"
+                  type="datetime"
+                  :clearable="false"
+                  style="width: 100%"
+                />
+              </el-form-item>
+              <el-form-item :label="t('accessEnd')">
+                <el-date-picker
+                  v-model="coverageForm.end"
+                  type="datetime"
+                  :clearable="false"
+                  style="width: 100%"
+                />
+              </el-form-item>
+              <div class="hint-line">{{ t('coverageTimeHint') }}</div>
+              <div class="grid2">
+                <el-form-item :label="t('coverageStep')">
+                  <el-input-number
+                    v-model="coverageForm.stepSeconds"
+                    :min="1"
+                    :max="3600"
+                    :step="10"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('coverageMinElevation')">
+                  <el-input-number
+                    v-model="coverageForm.minElevation"
+                    :min="0"
+                    :max="90"
+                    :precision="2"
+                    :step="0.5"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+              </div>
+              <div class="grid2">
+                <el-form-item :label="t('coverageNFold')">
+                  <el-input-number
+                    v-model="coverageForm.nFold"
+                    :min="1"
+                    :max="Math.max(1, coverageForm.assetKeys.length)"
+                    controls-position="right"
+                    style="width: 100%"
+                  />
+                </el-form-item>
+                <el-form-item :label="t('accessLighting')">
+                  <el-select v-model="coverageForm.lighting" style="width: 100%">
+                    <el-option :label="t('lightingNone')" value="none" />
+                    <el-option :label="t('lightingSunlight')" value="sunlight" />
+                    <el-option :label="t('lightingUmbra')" value="umbra" />
+                  </el-select>
+                </el-form-item>
+              </div>
+              <div class="grid2">
+                <el-form-item :label="t('accessMinRange')">
+                  <el-input v-model="coverageForm.minRange" placeholder="—" />
+                </el-form-item>
+                <el-form-item :label="t('accessMaxRange')">
+                  <el-input v-model="coverageForm.maxRange" placeholder="—" />
+                </el-form-item>
+              </div>
+              <el-form-item :label="t('accessOcclusion')">
+                <el-switch v-model="coverageForm.occludeEarth" />
+                <span class="hint-inline">{{ t('accessOcclusionHint') }}</span>
+              </el-form-item>
+            </el-form>
+            <div class="access-actions">
+              <el-button
+                type="primary"
+                size="small"
+                :loading="store.coverageBusy"
+                @click="onComputeCoverage"
+              >
+                {{ store.coverageBusy ? t('computingCoverage') : t('computeCoverage') }}
+              </el-button>
+              <el-button size="small" :loading="store.saving" @click="onSaveCoverageDefinition">
+                {{ t('save') }}
+              </el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :disabled="!coverageForm.definitionId"
+                @click="onDeleteCoverageDefinition(coverageForm.definitionId)"
+              >
+                {{ t('delete') }}
+              </el-button>
+            </div>
+
+            <el-alert
+              v-if="coverageJob?.status === 'failed'"
+              type="error"
+              :closable="false"
+              class="job-error"
+              :title="coverageJob.error ?? t('coverageFailed')"
+            />
+
+            <template v-if="coverage">
+              <div class="section-title">{{ t('coverageResult') }}</div>
+              <div class="access-participants">
+                {{ coverage.asset_names.join('、') || coverage.satellite_names.join('、') }}
+              </div>
+              <div class="stats">
+                <div class="stat">
+                  <span>{{ t('coverageRatio') }}</span>
+                  <b>{{ (coverage.coverage_ratio * 100).toFixed(1) }}%</b>
+                </div>
+                <div class="stat">
+                  <span>{{ t('coveredPoints') }}</span>
+                  <b>{{ coverage.covered_points }} / {{ coverage.total_points }}</b>
+                </div>
+              </div>
+              <div class="stats">
+                <div class="stat">
+                  <span>{{ t('coverageMeanRevisit') }}</span>
+                  <b>{{ formatDuration(coverage.mean_revisit_seconds) }}</b>
+                </div>
+                <div class="stat">
+                  <span>{{ t('coverageMaxRevisit') }}</span>
+                  <b>{{ formatDuration(coverage.max_revisit_seconds) }}</b>
+                </div>
+              </div>
+              <div class="stats">
+                <div class="stat">
+                  <span>{{ t('coverageNFoldRatio').replace('{n}', String(coverage.n_fold)) }}</span>
+                  <b>{{ (coverage.n_fold_coverage_ratio * 100).toFixed(1) }}%</b>
+                </div>
+                <div class="stat">
+                  <span>{{ t('coverageNFoldTimeRatio') }}</span>
+                  <b>{{ (coverage.n_fold_time_ratio * 100).toFixed(1) }}%</b>
+                </div>
+              </div>
+              <div class="hint-line">{{ t('coverageCaliberNote') }}</div>
+
+              <div v-if="coverageConstraintLabels.length" class="constraint-row">
+                <span class="constraint-label">{{ t('accessConstraints') }}</span>
+                <el-tag
+                  v-for="(label, index) in coverageConstraintLabels"
+                  :key="`${coverage.constraints[index]}-${index}`"
+                  size="small"
+                  effect="plain"
+                >
+                  {{ label }}
+                </el-tag>
+              </div>
+
+              <div class="coverage-metric-bar">
+                <span class="constraint-label">{{ t('coverageMetric') }}</span>
+                <el-radio-group v-model="coverageMetric" size="small">
+                  <el-radio-button value="visible">{{ t('coverageMetricVisible') }}</el-radio-button>
+                  <el-radio-button value="revisit">{{ t('coverageMetricRevisit') }}</el-radio-button>
+                  <el-radio-button value="n_fold">{{ t('coverageMetricNFold') }}</el-radio-button>
+                </el-radio-group>
+              </div>
+              <div v-if="coverageLegend" class="coverage-legend-inline">
+                <span class="legend-gradient" />
+                <span>0</span>
+                <span>{{ coverageLegend.max }}</span>
+                <span class="legend-label">{{ coverageLegend.label }}</span>
+                <span class="legend-note">{{ t('coverageLegendNote') }}</span>
+              </div>
+
+              <div v-if="coverageCurve" class="access-curve coverage-curve">
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <polygon class="coverage-area" :points="coverageCurve.area" />
+                  <polyline class="coverage-line" :points="coverageCurve.line" />
+                </svg>
+                <div class="curve-legend">
+                  <span class="legend-coverage">{{ t('coverageCurveLabel') }}</span>
+                </div>
+              </div>
+
+              <el-table
+                :data="coverageTablePoints"
+                size="small"
+                height="230"
+                class="table"
+                highlight-current-row
+                :row-class-name="coverageRowClass"
+                @row-click="onSelectCoveragePoint"
+              >
+                <el-table-column :label="`${t('latitude')}（°）`" width="86">
+                  <template #default="{ row }">
+                    {{ row.latitude_deg.toFixed(2) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="`${t('longitude')}（°）`" width="90">
+                  <template #default="{ row }">
+                    {{ row.longitude_deg.toFixed(2) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('coverageCovered')" width="70">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="row.covered ? 'success' : 'info'">
+                      {{ row.covered ? t('coverageCoveredYes') : t('coverageCoveredNo') }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="max_fold" :label="t('coverageMaxFold')" width="80" />
+                <el-table-column :label="t('coverageVisibleSeconds')" width="86">
+                  <template #default="{ row }">
+                    {{ formatDuration(row.visible_seconds) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('coverageMaxRevisit')" width="92">
+                  <template #default="{ row }">
+                    {{ formatDuration(row.max_revisit_seconds) }}
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('coverageMetricNFold')" width="92">
+                  <template #default="{ row }">
+                    {{ formatDuration(row.n_fold_seconds) }}
+                  </template>
+                </el-table-column>
+                <el-table-column prop="access_count" :label="t('coverageAccessCount')" width="72" />
+              </el-table>
+              <div class="hint-line">
+                {{ t('coverageTableHint') }}
+                <template v-if="selectedCoveragePoint">
+                  · {{ t('coverageSelectedPoint') }}
+                  {{ selectedCoveragePoint.latitude_deg.toFixed(2) }},
+                  {{ selectedCoveragePoint.longitude_deg.toFixed(2) }}
+                  · {{ selectedCoveragePoint.intervals.length }} {{ t('coverageIntervals') }}
+                </template>
+              </div>
+
+              <el-button
+                size="small"
+                :icon="Download"
+                class="full"
+                @click="onExportCoverageCsv"
+              >
+                {{ t('exportCsv') }}
+              </el-button>
+            </template>
+            <el-empty v-else :description="t('noCoverageResult')" :image-size="56" />
           </el-tab-pane>
 
           <el-tab-pane :label="t('tabPropagation')" name="propagation">
@@ -2122,14 +3510,76 @@ function formatDuration(seconds: number) {
             @click="togglePlayback"
           />
           <span class="clock">{{ currentClock }}</span>
-          <el-slider
-            v-model="playhead"
-            class="slider"
-            :min="0"
-            :max="playbackDuration"
-            :step="1"
-            :show-tooltip="false"
-          />
+          <div class="timeline-track">
+            <el-slider
+              v-model="playhead"
+              class="slider"
+              :min="0"
+              :max="playbackDuration"
+              :step="1"
+              :show-tooltip="false"
+            />
+            <div v-if="accessWindowBands.length" class="access-bands">
+              <span
+                v-for="band in accessWindowBands"
+                :key="band.index"
+                class="access-band"
+                :class="{ active: band.active }"
+                :style="{ left: `${band.left}%`, width: `${band.right - band.left}%` }"
+                :title="band.title"
+                @click="seekAccessWindow(band.startSeconds)"
+              />
+            </div>
+            <div v-if="linkWindowBands.length" class="access-bands link-bands">
+              <span
+                v-for="band in linkWindowBands"
+                :key="`link-${band.index}`"
+                class="access-band link-band"
+                :class="{ active: band.active }"
+                :style="{ left: `${band.left}%`, width: `${band.right - band.left}%` }"
+                :title="band.title"
+                @click="seekAccessWindow(band.startSeconds)"
+              />
+            </div>
+            <div v-if="radarWindowBands.length" class="access-bands radar-bands">
+              <span
+                v-for="band in radarWindowBands"
+                :key="`radar-${band.index}`"
+                class="access-band radar-band"
+                :class="{ active: band.active }"
+                :style="{ left: `${band.left}%`, width: `${band.right - band.left}%` }"
+                :title="band.title"
+                @click="seekAccessWindow(band.startSeconds)"
+              />
+            </div>
+            <div v-if="coverageAnalysisBand" class="coverage-bands">
+              <span
+                class="coverage-window-band"
+                :style="{
+                  left: `${coverageAnalysisBand.left}%`,
+                  width: `${coverageAnalysisBand.right - coverageAnalysisBand.left}%`
+                }"
+                :title="t('coverageAnalysisWindow')"
+              />
+            </div>
+            <div v-if="coverageIntervalBands.length" class="coverage-bands">
+              <span
+                v-for="band in coverageIntervalBands"
+                :key="band.index"
+                class="coverage-interval-band"
+                :style="{ left: `${band.left}%`, width: `${band.right - band.left}%` }"
+                :title="`#${band.index + 1}`"
+                @click="seekCoverageInterval(band.startSeconds)"
+              />
+            </div>
+          </div>
+          <span
+            v-if="linkWindowBands.length || radarWindowBands.length"
+            class="band-legend"
+            :title="`${bandLegend}（${t('timelineSourceNote')}）`"
+          >
+            {{ bandLegend }}（{{ t('timelineSourceNote') }}）
+          </span>
           <span class="duration">{{ formatDuration(playhead) }} / {{ formatDuration(playbackDuration) }}</span>
           <el-select v-model="speed" size="small" class="speed">
             <el-option label="1×" :value="1" />
@@ -2811,8 +4261,10 @@ function formatDuration(seconds: number) {
 .track-coverage {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 18px;
+  row-gap: 4px;
   min-height: 64px;
   padding: 8px 14px;
   border-top: 1px solid var(--kst-border);
@@ -2824,25 +4276,31 @@ function formatDuration(seconds: number) {
   }
 
   .stats {
-    flex: 1;
+    flex: 1 1 auto;
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin: 0;
     min-width: 0;
   }
 
   .stat {
-    flex: 1;
+    flex: 1 1 90px;
     max-width: 220px;
   }
 }
 
 .coverage-meta {
-  flex: none;
+  flex: 1 1 100%;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 2px 16px;
   min-width: 0;
+
+  .hint-line {
+    margin: 0;
+  }
 }
 
 .coverage-empty {
@@ -3124,6 +4582,296 @@ function formatDuration(seconds: number) {
 
   :deep(.el-table__row.active-row) {
     background: rgba(79, 195, 247, 0.16) !important;
+  }
+}
+.access-def-bar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+
+  .access-def-select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.access-actions {
+  display: flex;
+  gap: 6px;
+  margin: 4px 0 10px;
+
+  .el-button {
+    flex: 1;
+    margin: 0;
+  }
+}
+
+.hint-inline {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--kst-text-dim);
+}
+
+.access-participants {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--kst-accent-strong);
+}
+
+.access-curve {
+  position: relative;
+  height: 84px;
+  margin-bottom: 8px;
+  padding: 6px;
+  border: 1px solid var(--kst-border);
+  border-radius: 6px;
+  background: rgba(79, 195, 247, 0.04);
+
+  svg {
+    width: 100%;
+    height: 64px;
+    display: block;
+  }
+
+  polyline {
+    fill: none;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .curve-range {
+    stroke: #4fc3f7;
+    stroke-width: 1.4;
+  }
+
+  .curve-elevation {
+    stroke: #ffd54f;
+    stroke-width: 1.2;
+    stroke-dasharray: 4 3;
+  }
+}
+
+.curve-legend {
+  display: flex;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--kst-text-dim);
+
+  .legend-range::before,
+  .legend-elevation::before {
+    content: '';
+    display: inline-block;
+    width: 12px;
+    height: 2px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  .legend-range::before {
+    background: #4fc3f7;
+  }
+
+  .legend-elevation::before {
+    background: #ffd54f;
+  }
+}
+
+.timeline-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+
+  .slider {
+    margin: 0 6px;
+  }
+}
+
+.access-bands {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 1px;
+  height: 4px;
+  pointer-events: none;
+}
+
+.access-band {
+  position: absolute;
+  top: 0;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(102, 187, 106, 0.75);
+  cursor: pointer;
+  pointer-events: auto;
+
+  &.active {
+    background: #a5d6a7;
+    box-shadow: 0 0 6px rgba(165, 214, 167, 0.8);
+  }
+
+  &.link-band {
+    background: rgba(66, 165, 245, 0.8);
+
+    &.active {
+      background: #90caf9;
+      box-shadow: 0 0 6px rgba(144, 202, 249, 0.8);
+    }
+  }
+
+  &.radar-band {
+    background: rgba(255, 167, 38, 0.8);
+
+    &.active {
+      background: #ffcc80;
+      box-shadow: 0 0 6px rgba(255, 204, 128, 0.8);
+    }
+  }
+}
+
+.access-bands.link-bands {
+  bottom: 11px;
+}
+
+.access-bands.radar-bands {
+  bottom: 16px;
+}
+
+.band-legend {
+  font-size: 9px;
+  color: var(--kst-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 360px;
+}
+
+/* ------------------------------ 覆盖结果 ------------------------------ */
+
+.over-limit {
+  color: #ff8a65;
+}
+
+.coverage-metric-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  flex-wrap: wrap;
+}
+
+.coverage-legend-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 10px;
+  color: var(--kst-text-dim);
+  font-variant-numeric: tabular-nums;
+
+  .legend-gradient {
+    flex: 1;
+    height: 6px;
+    min-width: 80px;
+    border-radius: 3px;
+    background: linear-gradient(90deg, #1e88e5, #7cb342, #fdd835, #fb8c00, #e53935);
+  }
+
+  .legend-label {
+    color: var(--kst-text);
+  }
+
+  .legend-note {
+    color: var(--kst-text-dim);
+    font-size: 9px;
+    white-space: nowrap;
+  }
+}
+
+.coverage-curve {
+  .coverage-area {
+    fill: rgba(77, 208, 225, 0.16);
+    stroke: none;
+  }
+
+  .coverage-line {
+    fill: none;
+    stroke: #4dd0e1;
+    stroke-width: 1.4;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .legend-coverage {
+    color: #4dd0e1;
+  }
+}
+
+.coverage-legend {
+  position: absolute;
+  right: 12px;
+  bottom: 14px;
+  width: 168px;
+  padding: 8px 10px;
+  border: 1px solid var(--kst-border);
+  border-radius: 6px;
+  background: rgba(9, 13, 18, 0.85);
+  pointer-events: none;
+
+  .legend-title {
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: var(--kst-text);
+  }
+
+  .legend-bar {
+    height: 8px;
+    border-radius: 4px;
+    background: linear-gradient(90deg, #1e88e5, #7cb342, #fdd835, #fb8c00, #e53935);
+  }
+
+  .legend-scale {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 4px;
+    font-size: 10px;
+    color: var(--kst-text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .legend-note {
+    margin-top: 3px;
+    font-size: 9px;
+    color: var(--kst-text-dim);
+  }
+}
+
+.coverage-bands {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 6px;
+  height: 4px;
+  pointer-events: none;
+}
+
+.coverage-window-band {
+  position: absolute;
+  top: 0;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(77, 208, 225, 0.28);
+}
+
+.coverage-interval-band {
+  position: absolute;
+  top: 0;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(77, 208, 225, 0.85);
+  cursor: pointer;
+  pointer-events: auto;
+
+  &:hover {
+    background: #80deea;
+    box-shadow: 0 0 6px rgba(128, 222, 234, 0.8);
   }
 }
 </style>

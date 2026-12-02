@@ -11,14 +11,14 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use stkcraft_geocalc::{
     frame::{FrameRotation, Frames},
     pck::Pck,
 };
 use stkcraft_time::{
-    convert::{ut1_minus_utc as convert_ut1_minus_utc, utc_to_et, utc_to_tai},
+    convert::{et_to_utc, ut1_minus_utc as convert_ut1_minus_utc, utc_to_et, utc_to_tai},
     Calendar, EopTable, LeapSecondTable, TimeError, UtcDateTime,
 };
 
@@ -286,6 +286,28 @@ impl TimeContext {
             &self.lsk,
         )
         .map_err(time_error)
+    }
+
+    /// ET（TDB 秒，J2000 起算）→ UTC。
+    ///
+    /// 供 `search_scalar*` 回调把 ET 自变量换回 UTC；与 [`Self::et`] 使用同一
+    /// LSK，保证正反变换一致。
+    pub fn utc_from_et(&self, et: f64) -> Result<DateTime<Utc>, String> {
+        let value = et_to_utc(et, Calendar::Gregorian, &self.lsk).map_err(time_error)?;
+        let seconds = value.second.floor().clamp(0.0, 59.0) as u32;
+        let nanos = ((value.second - value.second.floor()) * 1.0e9).round() as u32;
+        let base = chrono::Utc
+            .with_ymd_and_hms(
+                value.year,
+                value.month as u32,
+                value.day as u32,
+                value.hour as u32,
+                value.minute as u32,
+                seconds,
+            )
+            .single()
+            .ok_or_else(|| format!("ET {et} 对应的 UTC 时间非法"))?;
+        Ok(base + chrono::Duration::nanoseconds(i64::from(nanos.min(999_999_999))))
     }
 
     /// UTC 儒略日。

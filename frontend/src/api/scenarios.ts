@@ -1,5 +1,5 @@
 import { request } from './http'
-import type { LinkOptions, RadarOptions } from './jobs'
+import type { CoverageRegion, LinkOptions, RadarOptions } from './jobs'
 
 export type PropagatorType = 'sgp4' | 'numerical'
 export type AttitudeMode = 'nadir' | 'sun' | 'fixed'
@@ -76,11 +76,69 @@ export interface ConstellationObject {
   satellite_ids: string[]
 }
 
+export type AccessParticipantKind = 'satellite' | 'ground_station' | 'sensor'
+
+export interface AccessParticipant {
+  kind: AccessParticipantKind
+  id: string
+}
+
+export type AccessLighting = 'none' | 'sunlight' | 'umbra'
+
+export interface AccessDefinition {
+  id: string
+  name: string
+  enabled: boolean
+  color: string
+  from: AccessParticipant
+  to: AccessParticipant
+  start: string
+  end: string
+  step_seconds: number
+  min_elevation_deg?: number | null
+  azimuth_min_deg?: number | null
+  azimuth_max_deg?: number | null
+  occlude_earth: boolean
+  min_range_km?: number | null
+  max_range_km?: number | null
+  lighting: AccessLighting
+  last_job_id?: string | null
+}
+
 export interface ScenarioData {
   satellites: SatelliteObject[]
   ground_stations: GroundStationObject[]
   sensors: SensorObject[]
   constellations: ConstellationObject[]
+  access_definitions: AccessDefinition[]
+  coverage_definitions: CoverageDefinition[]
+}
+
+export type CoverageAssetKind = 'satellite' | 'sensor'
+
+export interface CoverageAsset {
+  kind: CoverageAssetKind
+  id: string
+}
+
+export interface CoverageDefinition {
+  id: string
+  name: string
+  enabled: boolean
+  color: string
+  region: CoverageRegion
+  grid_step_deg: number
+  assets: CoverageAsset[]
+  start: string
+  end: string
+  step_seconds: number
+  min_elevation_deg: number
+  occlude_earth: boolean
+  min_range_km?: number | null
+  max_range_km?: number | null
+  lighting: AccessLighting
+  n_fold: number
+  last_job_id?: string | null
 }
 
 export interface Scenario {
@@ -150,7 +208,14 @@ export function importScenario(payload: ScenarioPayload) {
 }
 
 export function emptyScenarioData(): ScenarioData {
-  return { satellites: [], ground_stations: [], sensors: [], constellations: [] }
+  return {
+    satellites: [],
+    ground_stations: [],
+    sensors: [],
+    constellations: [],
+    access_definitions: [],
+    coverage_definitions: []
+  }
 }
 
 export interface SpaceTrackTle {

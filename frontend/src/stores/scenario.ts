@@ -9,6 +9,10 @@ import {
   importScenario,
   listScenarios,
   updateScenario,
+  type AccessDefinition,
+  type AccessParticipant,
+  type CoverageAsset,
+  type CoverageDefinition,
   type Scenario,
   type ScenarioData,
   type ScenarioPayload,
@@ -16,6 +20,7 @@ import {
 } from '@/api/scenarios'
 import {
   createJob,
+  getJob,
   waitForJob,
   type AccessReport,
   type ConstellationAnalysisReport,
@@ -69,10 +74,14 @@ export const useScenarioStore = defineStore('scenario', () => {
   const accessReport = ref<AccessReport | null>(null)
   const accessJob = ref<Job | null>(null)
   const accessBusy = ref(false)
+  /** 结果恢复的请求序号，用于丢弃切换定义后才返回的旧任务请求。 */
+  let accessRestoreSeq = 0
 
   const coverageReport = ref<CoverageReport | null>(null)
   const coverageJob = ref<Job | null>(null)
   const coverageBusy = ref(false)
+  /** 覆盖结果恢复的请求序号，用于丢弃切换定义后才返回的旧任务请求。 */
+  let coverageRestoreSeq = 0
 
   const environmentReport = ref<EnvironmentReport | null>(null)
   const environmentJob = ref<Job | null>(null)
@@ -110,10 +119,8 @@ export const useScenarioStore = defineStore('scenario', () => {
   function resetResults() {
     propagation.value = null
     propagationJob.value = null
-    accessReport.value = null
-    accessJob.value = null
-    coverageReport.value = null
-    coverageJob.value = null
+    clearAccessReport()
+    clearCoverageReport()
     environmentReport.value = null
     environmentJob.value = null
     compareReport.value = null
@@ -256,6 +263,8 @@ export const useScenarioStore = defineStore('scenario', () => {
           max_range_km: 6000
         }
       ],
+      access_definitions: [],
+      coverage_definitions: [],
       constellations: []
     }
     return create('示例场景 · 多对象分析', '包含 3 颗卫星、2 个地面站与 2 个传感器的演示场景', data)
@@ -320,6 +329,9 @@ export const useScenarioStore = defineStore('scenario', () => {
     if (!Array.isArray(data.constellations)) {
       data.constellations = []
     }
+    if (!Array.isArray(data.coverage_definitions)) {
+      data.coverage_definitions = []
+    }
     const created = await importScenario({
       name: candidate.name?.trim() || '导入场景',
       description: candidate.description ?? '',
@@ -369,8 +381,11 @@ export const useScenarioStore = defineStore('scenario', () => {
   }
 
   async function runAccess(params: {
-    satelliteId: string
-    stationId: string
+    satelliteId?: string
+    stationId?: string
+    from?: AccessParticipant
+    to?: AccessParticipant
+    accessDefinitionId?: string
     start: Date
     end: Date
     stepSeconds?: number
@@ -378,31 +393,47 @@ export const useScenarioStore = defineStore('scenario', () => {
     azimuthMinDeg?: number | null
     azimuthMaxDeg?: number | null
     sensorId?: string | null
+    minRangeKm?: number | null
+    maxRangeKm?: number | null
+    lighting?: 'none' | 'sunlight' | 'umbra' | null
+    occludeEarth?: boolean
   }) {
     if (!current.value || accessBusy.value) return null
     accessBusy.value = true
-    accessReport.value = null
+    clearAccessReport()
     try {
+      const payload: Record<string, unknown> = {
+        start: params.start.toISOString(),
+        end: params.end.toISOString(),
+        step_seconds: params.stepSeconds ?? 30
+      }
+      if (params.satelliteId) payload.satellite_id = params.satelliteId
+      if (params.stationId) payload.ground_station_id = params.stationId
+      if (params.from && params.to) {
+        payload.from = params.from
+        payload.to = params.to
+      }
+      if (params.accessDefinitionId) {
+        payload.access_definition_id = params.accessDefinitionId
+      }
+      if (params.minElevationDeg != null) {
+        payload.min_elevation_deg = params.minElevationDeg
+      }
+      if (params.azimuthMinDeg != null && params.azimuthMaxDeg != null) {
+        payload.azimuth_min_deg = params.azimuthMinDeg
+        payload.azimuth_max_deg = params.azimuthMaxDeg
+      }
+      if (params.sensorId) payload.sensor_id = params.sensorId
+      if (params.minRangeKm != null) payload.min_range_km = params.minRangeKm
+      if (params.maxRangeKm != null) payload.max_range_km = params.maxRangeKm
+      if (params.lighting && params.lighting !== 'none') {
+        payload.lighting = params.lighting
+      }
+      if (params.occludeEarth != null) payload.occlude_earth = params.occludeEarth
       const job = await createJob({
         scenario_id: current.value.id,
         kind: 'access',
-        params: {
-          satellite_id: params.satelliteId,
-          ground_station_id: params.stationId,
-          start: params.start.toISOString(),
-          end: params.end.toISOString(),
-          step_seconds: params.stepSeconds ?? 30,
-          ...(params.minElevationDeg != null
-            ? { min_elevation_deg: params.minElevationDeg }
-            : {}),
-          ...(params.azimuthMinDeg != null && params.azimuthMaxDeg != null
-            ? {
-                azimuth_min_deg: params.azimuthMinDeg,
-                azimuth_max_deg: params.azimuthMaxDeg
-              }
-            : {}),
-          ...(params.sensorId ? { sensor_id: params.sensorId } : {})
-        }
+        params: payload
       })
       accessJob.value = job
       const done = await waitForJob(job.id)
@@ -417,36 +448,103 @@ export const useScenarioStore = defineStore('scenario', () => {
     }
   }
 
+  /** 将 Access 定义写入当前场景数据（新建或更新）。 */
+  async function saveAccessDefinition(definition: AccessDefinition) {
+    if (!current.value) return null
+    const data = JSON.parse(JSON.stringify(current.value.data)) as ScenarioData
+    if (!data.access_definitions) data.access_definitions = []
+    const index = data.access_definitions.findIndex((item) => item.id === definition.id)
+    if (index >= 0) {
+      data.access_definitions[index] = definition
+    } else {
+      data.access_definitions.push(definition)
+    }
+    return saveData(data, { resetResults: false })
+  }
+
+  /** 删除 Access 定义。 */
+  async function deleteAccessDefinition(id: string) {
+    if (!current.value) return null
+    const data = JSON.parse(JSON.stringify(current.value.data)) as ScenarioData
+    data.access_definitions = (data.access_definitions ?? []).filter(
+      (item) => item.id !== id
+    )
+    return saveData(data, { resetResults: false })
+  }
+
+  /** 清空当前 Access 结果，使表 / 曲线 / 时间线 / 三维同时回到空态。 */
+  function clearAccessReport() {
+    accessRestoreSeq += 1
+    accessReport.value = null
+    accessJob.value = null
+  }
+
+  /**
+   * 按定义的 last_job_id 恢复历史 Access 结果。
+   * 任务缺失、失败或不是 Access 时按空态处理；恢复期间再次切换定义时，旧请求不会覆盖新状态。
+   */
+  async function restoreAccessReport(jobId: string): Promise<AccessReport | null> {
+    clearAccessReport()
+    const seq = accessRestoreSeq
+    try {
+      const job = await getJob(jobId)
+      if (seq !== accessRestoreSeq) return null
+      if (job.kind !== 'access' || job.status !== 'succeeded' || !job.result) return null
+      accessJob.value = job
+      accessReport.value = job.result as AccessReport
+      return accessReport.value
+    } catch {
+      return null
+    }
+  }
+
   async function runCoverage(params: {
-    satelliteIds: string[]
-    start: Date
-    end: Date
+    coverageDefinitionId?: string | null
+    assets?: CoverageAsset[]
+    satelliteIds?: string[]
+    start?: Date
+    end?: Date
     stepSeconds?: number
-    region: CoverageRegion
+    region?: CoverageRegion
     gridStepDeg?: number
     minElevationDeg?: number
+    nFold?: number
+    occludeEarth?: boolean
+    minRangeKm?: number | null
+    maxRangeKm?: number | null
+    lighting?: 'none' | 'sunlight' | 'umbra' | null
   }) {
     if (!current.value || coverageBusy.value) return null
     coverageBusy.value = true
-    coverageReport.value = null
+    clearCoverageReport()
     try {
+      const payload: Record<string, unknown> = {}
+      if (params.coverageDefinitionId) {
+        payload.coverage_definition_id = params.coverageDefinitionId
+      } else {
+        if (params.start) payload.start = params.start.toISOString()
+        if (params.end) payload.end = params.end.toISOString()
+        if (params.region) payload.region = params.region
+        if (params.satelliteIds && params.satelliteIds.length > 0) {
+          payload.satellite_ids = params.satelliteIds
+        }
+        if (params.assets && params.assets.length > 0) payload.assets = params.assets
+        payload.step_seconds = params.stepSeconds ?? 60
+        payload.grid_step_deg = params.gridStepDeg ?? 2
+        payload.min_elevation_deg = params.minElevationDeg ?? 5
+        if (params.nFold != null) payload.n_fold = params.nFold
+        if (params.occludeEarth != null) payload.occlude_earth = params.occludeEarth
+        if (params.minRangeKm != null) payload.min_range_km = params.minRangeKm
+        if (params.maxRangeKm != null) payload.max_range_km = params.maxRangeKm
+        if (params.lighting && params.lighting !== 'none') payload.lighting = params.lighting
+      }
       const job = await createJob({
         scenario_id: current.value.id,
         kind: 'coverage',
-        params: {
-          ...(params.satelliteIds.length > 0
-            ? { satellite_ids: params.satelliteIds }
-            : {}),
-          start: params.start.toISOString(),
-          end: params.end.toISOString(),
-          step_seconds: params.stepSeconds ?? 60,
-          region: params.region,
-          grid_step_deg: params.gridStepDeg ?? 2,
-          min_elevation_deg: params.minElevationDeg ?? 5
-        }
+        params: payload
       })
       coverageJob.value = job
-      const done = await waitForJob(job.id)
+      const done = await waitForJob(job.id, 300_000)
       coverageJob.value = done
       if (done.status !== 'succeeded') {
         throw new Error(done.error ?? '覆盖计算失败')
@@ -455,6 +553,56 @@ export const useScenarioStore = defineStore('scenario', () => {
       return coverageReport.value
     } finally {
       coverageBusy.value = false
+    }
+  }
+
+  /** 将覆盖定义写入当前场景数据（新建或更新）。 */
+  async function saveCoverageDefinition(definition: CoverageDefinition) {
+    if (!current.value) return null
+    const data = JSON.parse(JSON.stringify(current.value.data)) as ScenarioData
+    if (!data.coverage_definitions) data.coverage_definitions = []
+    const index = data.coverage_definitions.findIndex((item) => item.id === definition.id)
+    if (index >= 0) {
+      data.coverage_definitions[index] = definition
+    } else {
+      data.coverage_definitions.push(definition)
+    }
+    return saveData(data, { resetResults: false })
+  }
+
+  /** 删除覆盖定义。 */
+  async function deleteCoverageDefinition(id: string) {
+    if (!current.value) return null
+    const data = JSON.parse(JSON.stringify(current.value.data)) as ScenarioData
+    data.coverage_definitions = (data.coverage_definitions ?? []).filter(
+      (item) => item.id !== id
+    )
+    return saveData(data, { resetResults: false })
+  }
+
+  /** 清空当前覆盖结果，使表 / 曲线 / 时间线 / 三维同时回到空态。 */
+  function clearCoverageReport() {
+    coverageRestoreSeq += 1
+    coverageReport.value = null
+    coverageJob.value = null
+  }
+
+  /**
+   * 按定义的 last_job_id 恢复历史覆盖结果。
+   * 任务缺失、失败或不是覆盖任务时按空态处理；恢复期间再次切换定义时，旧请求不会覆盖新状态。
+   */
+  async function restoreCoverageReport(jobId: string): Promise<CoverageReport | null> {
+    clearCoverageReport()
+    const seq = coverageRestoreSeq
+    try {
+      const job = await getJob(jobId)
+      if (seq !== coverageRestoreSeq) return null
+      if (job.kind !== 'coverage' || job.status !== 'succeeded' || !job.result) return null
+      coverageJob.value = job
+      coverageReport.value = job.result as CoverageReport
+      return coverageReport.value
+    } catch {
+      return null
     }
   }
 
@@ -588,6 +736,8 @@ export const useScenarioStore = defineStore('scenario', () => {
       satellites: [...data.satellites, ...additions],
       ground_stations: data.ground_stations,
       sensors: data.sensors,
+      access_definitions: data.access_definitions ?? [],
+      coverage_definitions: data.coverage_definitions ?? [],
       constellations: [...(data.constellations ?? []), report.constellation]
     }
     await saveData(next)
@@ -789,7 +939,15 @@ export const useScenarioStore = defineStore('scenario', () => {
     importFromJson,
     runPropagation,
     runAccess,
+    saveAccessDefinition,
+    deleteAccessDefinition,
+    clearAccessReport,
+    restoreAccessReport,
     runCoverage,
+    saveCoverageDefinition,
+    deleteCoverageDefinition,
+    clearCoverageReport,
+    restoreCoverageReport,
     runEnvironment,
     runComparison,
     runLink,

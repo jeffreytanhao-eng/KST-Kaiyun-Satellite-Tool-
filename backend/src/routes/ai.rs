@@ -255,6 +255,7 @@ fn coverage_summary(report: &CoverageReport) -> Value {
         "task": "regional_coverage",
         "satellites": report.satellite_names,
         "window": { "start": report.start, "end": report.end, "step_seconds": report.step_seconds },
+        "analysis_total_seconds": (report.analysis_total_seconds * 10.0).round() / 10.0,
         "min_elevation_deg": report.min_elevation_deg,
         "region_deg": {
             "min_lat": report.region.min_latitude_deg,
@@ -263,12 +264,30 @@ fn coverage_summary(report: &CoverageReport) -> Value {
             "max_lon": report.region.max_longitude_deg
         },
         "grid_step_deg": report.grid_step_deg,
+        // 覆盖口径：等经纬网格、点数比、未做面积加权；供模型引用而不是自行假设。
+        "grid_caliber": {
+            "grid": "equal_angle_lat_lon",
+            "grid_note": "等经纬网格，按固定步长取点",
+            "coverage_ratio": "covered_grid_points / total_grid_points",
+            "area_weighted": false,
+            "note": "简单覆盖率为网格点计数，未做面积加权"
+        },
         "total_points": report.total_points,
         "covered_points": report.covered_points,
         "coverage_ratio": (report.coverage_ratio * 10_000.0).round() / 10_000.0,
+        "mean_revisit_seconds": (report.mean_revisit_seconds * 10.0).round() / 10.0,
+        "max_revisit_seconds": (report.max_revisit_seconds * 10.0).round() / 10.0,
+        "n_fold": report.n_fold,
+        "n_fold_coverage_ratio": (report.n_fold_coverage_ratio * 10_000.0).round() / 10_000.0,
+        "n_fold_time_ratio": (report.n_fold_time_ratio * 10_000.0).round() / 10_000.0,
         "total_visible_seconds": (report.total_visible_seconds * 10.0).round() / 10.0,
         "average_visible_seconds": (report.average_visible_seconds * 10.0).round() / 10.0,
         "max_visible_seconds": (report.max_visible_seconds * 10.0).round() / 10.0,
+        "constraints": report.constraints,
+        "lighting": report.lighting,
+        "occlude_earth": report.occlude_earth,
+        "reference_frame": report.reference_frame,
+        "time_context": report.time_context,
         "best_points": best_points,
         "uncovered_sample": gaps,
         "uncovered_count": report.total_points.saturating_sub(report.covered_points),
@@ -725,9 +744,9 @@ async fn interpret(
     .await;
 
     let system = if language_instruction(payload.locale.as_deref()).starts_with("Please") {
-        "You are a senior space mission analyst. Interpret the computation results, highlight key findings and actionable risks. Do not invent data."
+        "You are a senior space mission analyst. Interpret only the provided backend computation results. You must state the reference frame, time basis, constraints and applicability limits. If the summary lacks error estimates, applicability limits, or coverage grid caliber, do not present seemingly definitive orbit-determination or coverage conclusions; explicitly flag that limitation. Do not invent data."
     } else {
-        "你是一位资深航天任务分析专家。请基于给定的计算结果做解读，突出关键结论、约束影响与可执行建议，不要编造未提供的数据。"
+        "你是一位资深航天任务分析专家。请仅基于给定的后端计算结果做解读，必须说明结果所依赖的参考系、时间口径、约束与适用边界；若摘要未提供误差估计、适用边界或覆盖网格口径，禁止给出看似确定的定轨或覆盖结论，并须明确标注该限制。不要编造未提供的数据。"
     };
     let user_prompt = format!(
         "{}\n\n以下是后端计算的摘要数据（JSON）：\n```json\n{}\n```",
@@ -846,12 +865,12 @@ async fn report(
 
     let english = language_instruction(payload.locale.as_deref()).starts_with("Please");
     let system = if english {
-        "You are a senior space mission analyst writing a formal computation report in Markdown."
+        "You are a senior space mission analyst writing a formal computation report in Markdown. You must state the reference frame, time basis, constraints and applicability limits. If error estimates, applicability limits, or coverage grid caliber are missing from the given data, do not present seemingly definitive orbit or coverage conclusions; state that limitation explicitly. Do not invent data."
     } else {
-        "你是一位资深航天任务分析专家，需要基于计算结果撰写正式的 Markdown 报告。"
+        "你是一位资深航天任务分析专家，需要基于计算结果撰写正式的 Markdown 报告。报告中必须写明参考系、时间口径、约束与适用边界；若给定数据缺少误差说明、适用边界或覆盖网格口径，不得给出看似确定的定轨或覆盖结论，须在局限中明确说明。不要编造数据。"
     };
     let user_prompt = format!(
-        "{}\n\n请基于以下后端计算结果撰写报告，包含：任务概述、方法与约束、关键结果、风险与建议、结论。结尾注明“本报告由 AI 生成，需人工复核”。\n\n```json\n{}\n```",
+        "{}\n\n请基于以下后端计算结果撰写报告，包含：任务概述、方法与约束、关键结果、风险与建议、局限与适用边界、结论。结尾注明“本报告由 AI 生成，需人工复核”。\n\n```json\n{}\n```",
         language_instruction(payload.locale.as_deref()),
         serde_json::to_string_pretty(&summary.summary).unwrap_or_default()
     );
@@ -1094,4 +1113,88 @@ async fn list_interpretations(
     };
 
     Ok(Json(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orbit::{CoverageRegion, CoverageReport};
+    use crate::time::TimeMetadata;
+
+    fn sample_coverage_report() -> CoverageReport {
+        CoverageReport {
+            satellite_ids: vec!["sat-1".into()],
+            satellite_names: vec!["示例星".into()],
+            start: "2026-12-02T00:00:00.000Z".into(),
+            end: "2026-12-02T06:00:00.000Z".into(),
+            step_seconds: 60.0,
+            min_elevation_deg: 5.0,
+            region: CoverageRegion {
+                min_latitude_deg: -10.0,
+                max_latitude_deg: 10.0,
+                min_longitude_deg: 20.0,
+                max_longitude_deg: 40.0,
+            },
+            grid_step_deg: 5.0,
+            total_points: 25,
+            covered_points: 10,
+            uncovered_points: 15,
+            multi_covered_points: 4,
+            coverage_ratio: 0.4,
+            average_visible_seconds: 120.0,
+            max_visible_seconds: 300.0,
+            total_visible_seconds: 1200.0,
+            definition_id: Some("cov-1".into()),
+            n_fold: 2,
+            mean_revisit_seconds: 600.0,
+            max_revisit_seconds: 1800.0,
+            n_fold_coverage_ratio: 0.12,
+            n_fold_time_ratio: 0.05,
+            lighting: "none".into(),
+            occlude_earth: true,
+            min_range_km: None,
+            max_range_km: None,
+            constraints: vec!["min_elevation".into()],
+            asset_names: vec!["示例星".into()],
+            analysis_total_seconds: 21_600.0,
+            satellite_stats: Vec::new(),
+            reference_frame: "PEF".into(),
+            time_context: Some(TimeMetadata {
+                leap_second_source: "内置".into(),
+                eop_source: None,
+                eop_loaded: false,
+                polar_motion_applied: false,
+                ut1_source: "UTC".into(),
+                note: "测试时间上下文".into(),
+            }),
+            curve: Vec::new(),
+            points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coverage_summary_carries_fom_and_grid_caliber() {
+        let summary = coverage_summary(&sample_coverage_report());
+
+        // 三种基础 FOM 与参考系 / 时间上下文须显式提供，供模型引用。
+        assert_eq!(summary["n_fold"], 2);
+        assert_eq!(summary["mean_revisit_seconds"], 600.0);
+        assert_eq!(summary["max_revisit_seconds"], 1800.0);
+        assert_eq!(summary["n_fold_coverage_ratio"], 0.12);
+        assert_eq!(summary["reference_frame"], "PEF");
+        assert_eq!(summary["time_context"]["ut1_source"], "UTC");
+
+        // 网格口径：等经纬网格、点数比、未做面积加权。
+        assert_eq!(summary["grid_caliber"]["grid"], "equal_angle_lat_lon");
+        assert_eq!(summary["grid_caliber"]["area_weighted"], false);
+        assert_eq!(
+            summary["grid_caliber"]["coverage_ratio"],
+            "covered_grid_points / total_grid_points"
+        );
+
+        // 官方简单覆盖率仍是至少覆盖一次的点数比。
+        assert_eq!(summary["total_points"], 25);
+        assert_eq!(summary["covered_points"], 10);
+        assert_eq!(summary["coverage_ratio"], 0.4);
+    }
 }

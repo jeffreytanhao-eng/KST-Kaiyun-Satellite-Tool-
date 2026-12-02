@@ -54,8 +54,12 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
   const sensorVisuals: SensorVisual[] = []
 
   let accessWindows: AccessWindow[] = []
-  let accessSatelliteId: string | null = null
-  let accessStationId: string | null = null
+  /** 参与方端点：卫星（含传感器宿主）或地面站。 */
+  interface AccessEndpoint {
+    satelliteId: string | null
+    stationId: string | null
+  }
+  let accessEndpoints: [AccessEndpoint, AccessEndpoint] | null = null
   let accessEntities: Cesium.Entity[] = []
   let linkEntity: Cesium.Entity | null = null
   let coveragePrimitive: Cesium.Primitive | null = null
@@ -144,8 +148,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     stationEntities.clear()
     sensorVisuals.length = 0
     accessWindows = []
-    accessSatelliteId = null
-    accessStationId = null
+    accessEndpoints = null
     accessEntities = []
     linkEntity = null
     playhead = 0
@@ -617,18 +620,29 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     }
   }
 
-  function showCoverage(report: CoverageReport | null) {
+  function showCoverage(
+    report: CoverageReport | null,
+    metric: 'visible' | 'revisit' | 'n_fold' = 'visible'
+  ) {
     const instance = viewer.value
     if (!instance) return
     clearCoverage()
     if (!report || report.points.length === 0) return
 
-    const maxVisible = Math.max(report.max_visible_seconds, 1)
+    const valueOf = (point: CoverageReport['points'][number]) => {
+      if (metric === 'revisit') return point.max_revisit_seconds
+      if (metric === 'n_fold') return point.n_fold_seconds
+      return point.visible_seconds
+    }
+    const maxValue = Math.max(
+      report.points.reduce((maximum, point) => Math.max(maximum, valueOf(point)), 0),
+      1
+    )
     const half = report.grid_step_deg / 2
     const instances: Cesium.GeometryInstance[] = []
     for (const point of report.points) {
       if (!point.covered) continue
-      const ratio = Math.min(1, point.visible_seconds / maxVisible)
+      const ratio = Math.min(1, valueOf(point) / maxValue)
       const color = Cesium.Color.fromHsl(
         0.55 - 0.55 * ratio,
         0.85,
@@ -674,6 +688,41 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     coveragePrimitive = null
   }
 
+  /** 结果端点 → 三维可解析对象。传感器使用其宿主卫星位置。 */
+  function accessEndpointOf(report: AccessReport, side: 'from' | 'to'): AccessEndpoint {
+    const type = side === 'from' ? report.from_type : report.to_type
+    const id = side === 'from' ? report.from_id : report.to_id
+    const bodyId = side === 'from' ? report.from_body_id : report.to_body_id
+    if (type === 'ground_station') {
+      return { satelliteId: null, stationId: id || null }
+    }
+    return { satelliteId: bodyId ?? id ?? null, stationId: null }
+  }
+
+  function endpointPosition(endpoint: AccessEndpoint): Cesium.Cartesian3 | null {
+    if (endpoint.satelliteId) {
+      const visual = satellites.get(endpoint.satelliteId)
+      if (!visual?.track) return null
+      const sample = sampleAt(visual.track.samples, playhead)
+      if (!sample) return null
+      return Cesium.Cartesian3.fromDegrees(
+        sample.longitude_deg,
+        sample.latitude_deg,
+        sample.altitude_km * 1000
+      )
+    }
+    if (endpoint.stationId) {
+      const station = stations.get(endpoint.stationId)
+      if (!station) return null
+      return Cesium.Cartesian3.fromDegrees(
+        station.longitude,
+        station.latitude,
+        station.altitudeKm * 1000
+      )
+    }
+    return null
+  }
+
   function updateAccessLink() {
     const instance = viewer.value
     if (!instance) return
@@ -681,35 +730,19 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     const within = accessWindows.find(
       (window) => playhead >= window.start_seconds && playhead <= window.end_seconds
     )
-    if (!within || !accessSatelliteId || !accessStationId) {
+    if (!within || !accessEndpoints) {
       if (linkEntity) linkEntity.show = false
       return
     }
 
-    const visual = satellites.get(accessSatelliteId)
-    const station = stations.get(accessStationId)
-    if (!visual?.track || !station) {
-      if (linkEntity) linkEntity.show = false
-      return
-    }
-    const sample = sampleAt(visual.track.samples, playhead)
-    if (!sample) {
+    const fromPosition = endpointPosition(accessEndpoints[0])
+    const toPosition = endpointPosition(accessEndpoints[1])
+    if (!fromPosition || !toPosition) {
       if (linkEntity) linkEntity.show = false
       return
     }
 
-    const positions = [
-      Cesium.Cartesian3.fromDegrees(
-        station.longitude,
-        station.latitude,
-        station.altitudeKm * 1000
-      ),
-      Cesium.Cartesian3.fromDegrees(
-        sample.longitude_deg,
-        sample.latitude_deg,
-        sample.altitude_km * 1000
-      )
-    ]
+    const positions = [fromPosition, toPosition]
 
     if (linkEntity) {
       linkEntity.polyline!.positions = new Cesium.ConstantProperty(positions)
@@ -743,13 +776,22 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       start_seconds: window.start_seconds + timeOffsetSeconds,
       end_seconds: window.end_seconds + timeOffsetSeconds
     }))
-    accessSatelliteId = report?.satellite_id ?? null
-    accessStationId = report?.ground_station_id ?? null
+    accessEndpoints = report
+      ? [accessEndpointOf(report, 'from'), accessEndpointOf(report, 'to')]
+      : null
 
     if (report && accessWindows.length > 0) {
-      const visual = satellites.get(report.satellite_id)
-      if (visual?.track) {
-        const color = Cesium.Color.fromCssColorString(ACCESS_COLOR)
+      const bodyIds = Array.from(
+        new Set(
+          [report.from_body_id, report.to_body_id].filter(
+            (value): value is string => Boolean(value)
+          )
+        )
+      )
+      const color = Cesium.Color.fromCssColorString(ACCESS_COLOR)
+      for (const bodyId of bodyIds) {
+        const visual = satellites.get(bodyId)
+        if (!visual?.track) continue
         for (const window of accessWindows) {
           const points = visual.track.samples.filter(
             (sample) =>
@@ -758,7 +800,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           )
           if (points.length < 2) continue
           const arc = instance.entities.add({
-            id: `access-arc-${window.index}`,
+            id: `access-arc-${bodyId}-${window.index}`,
             polyline: {
               positions: Cesium.Cartesian3.fromDegreesArrayHeights(
                 points.flatMap((sample) => [

@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { Delete, Plus } from '@element-plus/icons-vue'
 
-import type { GroundStationObject, SatelliteObject, SensorObject } from '@/api/scenarios'
+import type {
+  AccessDefinition,
+  CoverageDefinition,
+  GroundStationObject,
+  SatelliteObject,
+  SensorObject
+} from '@/api/scenarios'
 import { useI18n } from '@/i18n'
 
-type ObjectType = 'satellite' | 'station' | 'sensor'
+type ObjectType = 'satellite' | 'station' | 'sensor' | 'access' | 'coverage'
 
 interface ObjectSelection {
   type: ObjectType
@@ -15,6 +21,8 @@ defineProps<{
   satellites: SatelliteObject[]
   stations: GroundStationObject[]
   sensors: SensorObject[]
+  accessDefinitions: AccessDefinition[]
+  coverageDefinitions: CoverageDefinition[]
   selected: ObjectSelection | null
 }>()
 
@@ -155,19 +163,84 @@ function isActive(
       </div>
     </section>
 
-    <!-- 阶段 3、4 的 Access 定义与覆盖定义对象预留分组，当前仅显示专业空态。 -->
-    <section class="group reserved">
+    <!-- 阶段 3 的可保存 Access 定义。 -->
+    <section class="group">
       <header class="group-head">
-        <span class="group-title">{{ t('accessDefinitions') }} · 0</span>
+        <span class="group-title">{{ t('accessDefinitions') }} · {{ accessDefinitions.length }}</span>
+        <el-button link size="small" class="add" :title="t('addAccessDefinition')" @click="emit('add', 'access')">
+          <el-icon><Plus /></el-icon>
+        </el-button>
       </header>
-      <div class="empty">{{ t('noAccessDefinitions') }}</div>
+      <div v-if="accessDefinitions.length === 0" class="empty">{{ t('noAccessDefinitions') }}</div>
+      <div
+        v-for="definition in accessDefinitions"
+        :key="definition.id"
+        class="item"
+        :class="{ active: isActive(selected, 'access', definition.id) }"
+        @click="emit('select', { type: 'access', id: definition.id })"
+      >
+        <span class="dot" :style="{ background: definition.color || '#66bb6a' }" />
+        <span class="name" :title="definition.name">{{ definition.name }}</span>
+        <el-switch
+          size="small"
+          :model-value="definition.enabled"
+          class="toggle"
+          @click.stop
+          @update:model-value="
+            (value: string | number | boolean) =>
+              emit('toggle', { type: 'access', id: definition.id, enabled: Boolean(value) })
+          "
+        />
+        <el-button
+          link
+          size="small"
+          class="remove"
+          :title="t('delete')"
+          @click.stop="emit('delete', { type: 'access', id: definition.id })"
+        >
+          <el-icon><Delete /></el-icon>
+        </el-button>
+      </div>
     </section>
 
-    <section class="group reserved">
+    <!-- 阶段 4 的可保存覆盖定义。 -->
+    <section class="group">
       <header class="group-head">
-        <span class="group-title">{{ t('coverageDefinitions') }} · 0</span>
+        <span class="group-title">{{ t('coverageDefinitions') }} · {{ coverageDefinitions.length }}</span>
+        <el-button link size="small" class="add" :title="t('addCoverageDefinition')" @click="emit('add', 'coverage')">
+          <el-icon><Plus /></el-icon>
+        </el-button>
       </header>
-      <div class="empty">{{ t('noCoverageDefinitions') }}</div>
+      <div v-if="coverageDefinitions.length === 0" class="empty">{{ t('noCoverageDefinitions') }}</div>
+      <div
+        v-for="definition in coverageDefinitions"
+        :key="definition.id"
+        class="item"
+        :class="{ active: isActive(selected, 'coverage', definition.id) }"
+        @click="emit('select', { type: 'coverage', id: definition.id })"
+      >
+        <span class="dot grid" :style="{ background: definition.color || '#ffb74d' }" />
+        <span class="name" :title="definition.name">{{ definition.name }}</span>
+        <el-switch
+          size="small"
+          :model-value="definition.enabled"
+          class="toggle"
+          @click.stop
+          @update:model-value="
+            (value: string | number | boolean) =>
+              emit('toggle', { type: 'coverage', id: definition.id, enabled: Boolean(value) })
+          "
+        />
+        <el-button
+          link
+          size="small"
+          class="remove"
+          :title="t('delete')"
+          @click.stop="emit('delete', { type: 'coverage', id: definition.id })"
+        >
+          <el-icon><Delete /></el-icon>
+        </el-button>
+      </div>
     </section>
   </div>
 </template>
@@ -261,6 +334,10 @@ function isActive(
   border-radius: 2px;
   transform: rotate(45deg);
   box-shadow: none;
+}
+
+.dot.grid {
+  border-radius: 2px;
 }
 
 .name {

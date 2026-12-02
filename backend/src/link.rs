@@ -961,6 +961,8 @@ mod tests {
             ground_stations: vec![station],
             sensors: Vec::new(),
             constellations: Vec::new(),
+            access_definitions: Vec::new(),
+            coverage_definitions: Vec::new(),
         };
         (data, start, end)
     }

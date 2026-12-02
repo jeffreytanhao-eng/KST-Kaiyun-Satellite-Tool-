@@ -114,14 +114,35 @@ export interface AccessWindow {
   end_seconds: number
   duration_seconds: number
   max_elevation_deg: number
+  min_range_km: number
+  max_range_km: number
   constraints: string[]
 }
+
+export interface AccessSample {
+  t_seconds: number
+  elevation_deg: number | null
+  range_km: number
+  lighting_margin_km: number | null
+  g: number
+  ok: boolean
+}
+
+export type AccessParticipantType = 'satellite' | 'ground_station' | 'sensor'
 
 export interface AccessReport {
   satellite_id: string
   satellite_name: string
   ground_station_id: string
   ground_station_name: string
+  from_id: string
+  from_name: string
+  from_type: AccessParticipantType
+  to_id: string
+  to_name: string
+  to_type: AccessParticipantType
+  from_body_id: string | null
+  to_body_id: string | null
   min_elevation_deg: number
   start: string
   end: string
@@ -132,11 +153,15 @@ export interface AccessReport {
   constraints: string[]
   azimuth_min_deg: number | null
   azimuth_max_deg: number | null
+  min_range_km: number | null
+  max_range_km: number | null
+  lighting: 'none' | 'sunlight' | 'umbra'
   sensor_id: string | null
   sensor_name: string | null
   reference_frame?: string
   time_context?: TimeMetadata | null
   windows: AccessWindow[]
+  samples: AccessSample[]
 }
 
 export interface CoverageRegion {
@@ -146,6 +171,11 @@ export interface CoverageRegion {
   max_longitude_deg: number
 }
 
+export interface CoverageInterval {
+  start_seconds: number
+  end_seconds: number
+}
+
 export interface CoveragePoint {
   latitude_deg: number
   longitude_deg: number
@@ -153,6 +183,12 @@ export interface CoveragePoint {
   access_count: number
   max_elevation_deg: number
   covered: boolean
+  mean_revisit_seconds: number
+  max_revisit_seconds: number
+  max_fold: number
+  n_fold_seconds: number
+  n_fold_covered: boolean
+  intervals: CoverageInterval[]
 }
 
 export interface CoverageSatelliteStat {
@@ -162,6 +198,14 @@ export interface CoverageSatelliteStat {
   coverage_ratio: number
   total_visible_seconds: number
   max_visible_seconds: number
+}
+
+export interface CoverageCurveSample {
+  t_seconds: number
+  start_utc: string
+  covered_points: number
+  total_points: number
+  coverage_ratio: number
 }
 
 export interface CoverageReport {
@@ -181,8 +225,22 @@ export interface CoverageReport {
   average_visible_seconds: number
   max_visible_seconds: number
   total_visible_seconds: number
+  definition_id?: string | null
+  n_fold: number
+  mean_revisit_seconds: number
+  max_revisit_seconds: number
+  n_fold_coverage_ratio: number
+  n_fold_time_ratio: number
+  lighting: string
+  occlude_earth: boolean
+  min_range_km?: number | null
+  max_range_km?: number | null
+  constraints: string[]
+  asset_names: string[]
+  analysis_total_seconds: number
   satellite_stats: CoverageSatelliteStat[]
   points: CoveragePoint[]
+  curve: CoverageCurveSample[]
   reference_frame?: string
   time_context?: TimeMetadata | null
 }

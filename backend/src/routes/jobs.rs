@@ -23,7 +23,7 @@ use crate::{
     policy::{self, actions},
     radar::{self, RadarOptions, RadarReport},
     report::{self, ReportDocument, ReportRequest},
-    scenario::ScenarioData,
+    scenario::{AccessParticipant, CoverageAsset, ScenarioData},
     state::AppState,
 };
 
@@ -182,9 +182,20 @@ struct PropagationParams {
 
 #[derive(Debug, Clone, Deserialize)]
 struct AccessParams {
+    #[serde(default)]
     satellite_id: String,
+    #[serde(default)]
     ground_station_id: String,
+    /// 可保存 Access 定义 id；提供时优先按定义解析参与者与时间窗。
+    #[serde(default)]
+    access_definition_id: Option<String>,
+    #[serde(default)]
+    from: Option<AccessParticipant>,
+    #[serde(default)]
+    to: Option<AccessParticipant>,
+    #[serde(default)]
     start: String,
+    #[serde(default)]
     end: String,
     #[serde(default = "default_step")]
     step_seconds: f64,
@@ -196,6 +207,14 @@ struct AccessParams {
     azimuth_max_deg: Option<f64>,
     #[serde(default)]
     sensor_id: Option<String>,
+    #[serde(default)]
+    min_range_km: Option<f64>,
+    #[serde(default)]
+    max_range_km: Option<f64>,
+    #[serde(default)]
+    lighting: Option<String>,
+    #[serde(default)]
+    occlude_earth: Option<bool>,
 }
 
 impl AccessParams {
@@ -205,23 +224,218 @@ impl AccessParams {
             azimuth_min_deg: self.azimuth_min_deg,
             azimuth_max_deg: self.azimuth_max_deg,
             sensor_id: self.sensor_id.clone(),
+            min_range_km: self.min_range_km,
+            max_range_km: self.max_range_km,
+            lighting: self.lighting.clone(),
+            occlude_earth: self.occlude_earth,
         }
     }
+
+    /// 解析参与者、时间窗与约束：优先使用可保存定义，其次显式 from/to，最后旧星地参数。
+    fn resolve(
+        &self,
+        scenario: &ScenarioData,
+    ) -> Result<
+        (
+            AccessParticipant,
+            AccessParticipant,
+            DateTime<Utc>,
+            DateTime<Utc>,
+            f64,
+            AccessOptions,
+        ),
+        String,
+    > {
+        if let Some(definition_id) = self
+            .access_definition_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let definition = scenario
+                .access_definition(definition_id)
+                .ok_or_else(|| format!("场景中不存在 Access 定义 {definition_id}"))?;
+            let start = DateTime::parse_from_rfc3339(definition.start.trim())
+                .map_err(|_| "Access 定义开始时间格式无效".to_string())?
+                .with_timezone(&Utc);
+            let end = DateTime::parse_from_rfc3339(definition.end.trim())
+                .map_err(|_| "Access 定义结束时间格式无效".to_string())?
+                .with_timezone(&Utc);
+            let options = AccessOptions {
+                min_elevation_deg: definition.min_elevation_deg,
+                azimuth_min_deg: definition.azimuth_min_deg,
+                azimuth_max_deg: definition.azimuth_max_deg,
+                sensor_id: None,
+                min_range_km: definition.min_range_km,
+                max_range_km: definition.max_range_km,
+                lighting: Some(definition.lighting.clone()),
+                occlude_earth: Some(definition.occlude_earth),
+            };
+            return Ok((
+                definition.from.clone(),
+                definition.to.clone(),
+                start,
+                end,
+                definition.step_seconds,
+                options,
+            ));
+        }
+
+        if let (Some(from), Some(to)) = (self.from.clone(), self.to.clone()) {
+            let start = parse_access_time(&self.start, "start")?;
+            let end = parse_access_time(&self.end, "end")?;
+            return Ok((from, to, start, end, self.step_seconds, self.options()));
+        }
+
+        if self.satellite_id.trim().is_empty() || self.ground_station_id.trim().is_empty() {
+            return Err("请选择卫星与地面站，或提供 Access 定义的起止对象".to_string());
+        }
+        let start = parse_access_time(&self.start, "start")?;
+        let end = parse_access_time(&self.end, "end")?;
+        Ok((
+            AccessParticipant {
+                kind: "satellite".to_string(),
+                id: self.satellite_id.clone(),
+            },
+            AccessParticipant {
+                kind: "ground_station".to_string(),
+                id: self.ground_station_id.clone(),
+            },
+            start,
+            end,
+            self.step_seconds,
+            self.options(),
+        ))
+    }
+}
+
+fn parse_access_time(value: &str, label: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(value.trim())
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|_| format!("Access 参数 {label} 不是合法的时间格式"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CoverageParams {
+    /// 可保存覆盖定义 id；提供时优先按定义解析区域、资产、时间窗与 FOM 参数。
+    #[serde(default)]
+    coverage_definition_id: Option<String>,
     #[serde(default)]
     satellite_ids: Option<Vec<String>>,
+    /// 一次性的显式资产列表（卫星或传感器）；未提供时退回旧卫星列表。
+    #[serde(default)]
+    assets: Option<Vec<CoverageAsset>>,
+    #[serde(default)]
     start: String,
+    #[serde(default)]
     end: String,
     #[serde(default = "default_step")]
     step_seconds: f64,
-    region: CoverageRegion,
+    #[serde(default)]
+    region: Option<CoverageRegion>,
     #[serde(default = "default_grid_step")]
     grid_step_deg: f64,
     #[serde(default = "default_min_elevation")]
     min_elevation_deg: f64,
+    #[serde(default)]
+    min_range_km: Option<f64>,
+    #[serde(default)]
+    max_range_km: Option<f64>,
+    #[serde(default)]
+    lighting: Option<String>,
+    #[serde(default)]
+    occlude_earth: Option<bool>,
+    #[serde(default)]
+    n_fold: Option<u32>,
+}
+
+impl CoverageParams {
+    /// 解析覆盖请求：优先使用可保存定义，其次显式资产，最后旧卫星列表。
+    fn resolve(
+        &self,
+        scenario: &ScenarioData,
+    ) -> Result<(DateTime<Utc>, DateTime<Utc>, orbit::CoverageRequest), String> {
+        if let Some(definition_id) = self
+            .coverage_definition_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let definition = scenario
+                .coverage_definition(definition_id)
+                .ok_or_else(|| format!("场景中不存在覆盖定义 {definition_id}"))?;
+            if !definition.enabled {
+                return Err(format!("覆盖定义 {} 已停用", definition.name));
+            }
+            let start = DateTime::parse_from_rfc3339(definition.start.trim())
+                .map_err(|_| "覆盖定义开始时间格式无效".to_string())?
+                .with_timezone(&Utc);
+            let end = DateTime::parse_from_rfc3339(definition.end.trim())
+                .map_err(|_| "覆盖定义结束时间格式无效".to_string())?
+                .with_timezone(&Utc);
+            let request = orbit::CoverageRequest {
+                definition_id: Some(definition.id.clone()),
+                region: definition.region,
+                grid_step_deg: definition.grid_step_deg,
+                step_seconds: definition.step_seconds,
+                min_elevation_deg: definition.min_elevation_deg,
+                occlude_earth: definition.occlude_earth,
+                min_range_km: definition.min_range_km,
+                max_range_km: definition.max_range_km,
+                lighting: definition.lighting.clone(),
+                n_fold: definition.n_fold,
+                assets: definition.assets.clone(),
+            };
+            return Ok((start, end, request));
+        }
+
+        let region = self.region.ok_or_else(|| "请选择覆盖区域".to_string())?;
+        let start = parse_time(&self.start, "start").map_err(|err| err.to_string())?;
+        let end = parse_time(&self.end, "end").map_err(|err| err.to_string())?;
+        let assets: Vec<CoverageAsset> = if let Some(assets) =
+            self.assets.as_ref().filter(|items| !items.is_empty())
+        {
+            assets.clone()
+        } else if let Some(ids) = self.satellite_ids.as_ref().filter(|items| !items.is_empty()) {
+            ids.iter()
+                .map(|id| CoverageAsset {
+                    kind: "satellite".to_string(),
+                    id: id.clone(),
+                })
+                .collect()
+        } else {
+            scenario
+                .satellites
+                .iter()
+                .filter(|satellite| satellite.enabled)
+                .map(|satellite| CoverageAsset {
+                    kind: "satellite".to_string(),
+                    id: satellite.id.clone(),
+                })
+                .collect()
+        };
+        if assets.is_empty() {
+            return Err("请至少选择一个覆盖资产".into());
+        }
+        let n_fold = self
+            .n_fold
+            .unwrap_or_else(|| assets.len().clamp(1, 2) as u32);
+        let request = orbit::CoverageRequest {
+            definition_id: None,
+            region,
+            grid_step_deg: self.grid_step_deg,
+            step_seconds: self.step_seconds,
+            min_elevation_deg: self.min_elevation_deg,
+            occlude_earth: self.occlude_earth.unwrap_or(true),
+            min_range_km: self.min_range_km,
+            max_range_km: self.max_range_km,
+            lighting: self
+                .lighting
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            n_fold,
+            assets,
+        };
+        Ok((start, end, request))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -355,7 +569,36 @@ fn validate_params(kind: &str, params: &Value) -> Result<(), AppError> {
         "access" => {
             let params: AccessParams = serde_json::from_value(params.clone())
                 .map_err(|err| AppError::BadRequest(format!("Access 参数无效：{err}")))?;
-            if params.satellite_id.trim().is_empty() || params.ground_station_id.trim().is_empty() {
+            // 定义驱动时，参与者与时间窗在 run_job 中按场景解析。
+            if params
+                .access_definition_id
+                .as_deref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+            let explicit = match (&params.from, &params.to) {
+                (Some(from), Some(to)) => {
+                    if from.kind.trim().is_empty() || to.kind.trim().is_empty() {
+                        return Err(AppError::BadRequest("Access 参与方缺少类型".into()));
+                    }
+                    if from.id.trim().is_empty() || to.id.trim().is_empty() {
+                        return Err(AppError::BadRequest("Access 参与方缺少对象 id".into()));
+                    }
+                    true
+                }
+                (None, None) => false,
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "Access 参与方需同时提供起止对象".into(),
+                    ))
+                }
+            };
+            if !explicit
+                && (params.satellite_id.trim().is_empty()
+                    || params.ground_station_id.trim().is_empty())
+            {
                 return Err(AppError::BadRequest("请选择卫星与地面站".into()));
             }
             match (params.azimuth_min_deg, params.azimuth_max_deg) {
@@ -372,6 +615,28 @@ fn validate_params(kind: &str, params: &Value) -> Result<(), AppError> {
                 (None, None) => {}
                 _ => return Err(AppError::BadRequest("方位角范围需同时填写上下限".into())),
             }
+            for (value, label) in [
+                (params.min_range_km, "最小斜距"),
+                (params.max_range_km, "最大斜距"),
+            ] {
+                if let Some(value) = value {
+                    if !value.is_finite() || !(0.0..=1.0e9).contains(&value) {
+                        return Err(AppError::BadRequest(format!("{label}需为非负有限值")));
+                    }
+                }
+            }
+            if let (Some(minimum), Some(maximum)) = (params.min_range_km, params.max_range_km) {
+                if minimum >= maximum {
+                    return Err(AppError::BadRequest("最小斜距必须小于最大斜距".into()));
+                }
+            }
+            if let Some(lighting) = params.lighting.as_deref() {
+                if !matches!(lighting, "none" | "sunlight" | "umbra") {
+                    return Err(AppError::BadRequest(
+                        "太阳约束需为 none、sunlight 或 umbra".into(),
+                    ));
+                }
+            }
             let start = parse_time(&params.start, "start")?;
             let end = parse_time(&params.end, "end")?;
             validate_window(start, end, params.step_seconds)
@@ -379,11 +644,25 @@ fn validate_params(kind: &str, params: &Value) -> Result<(), AppError> {
         "coverage" => {
             let params: CoverageParams = serde_json::from_value(params.clone())
                 .map_err(|err| AppError::BadRequest(format!("覆盖参数无效：{err}")))?;
+            if let Some(definition_id) = params
+                .coverage_definition_id
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                if definition_id.trim().is_empty() {
+                    return Err(AppError::BadRequest("覆盖定义 id 不能为空".into()));
+                }
+                // 定义内容已在场景保存时校验；计算阶段解析并再次校验。
+                return Ok(());
+            }
             if !(0.1..=30.0).contains(&params.grid_step_deg) {
                 return Err(AppError::BadRequest("网格步长需在 [0.1, 30] 度内".into()));
             }
             if !(0.0..=90.0).contains(&params.min_elevation_deg) {
                 return Err(AppError::BadRequest("最小仰角需在 [0, 90] 度内".into()));
+            }
+            if params.region.is_none() {
+                return Err(AppError::BadRequest("请选择覆盖区域".into()));
             }
             let start = parse_time(&params.start, "start")?;
             let end = parse_time(&params.end, "end")?;
@@ -812,26 +1091,40 @@ async fn job_report(
 
 fn access_csv(report: &AccessReport) -> String {
     let mut output = String::from(
-        "\u{feff}window,satellite,ground_station,constraints,sensor,min_elevation_deg,start_utc,end_utc,duration_seconds,max_elevation_deg,reference_frame,ut1_source\n",
+        "\u{feff}window,from,from_type,to,to_type,constraints,sensor,min_elevation_deg,min_range_km,max_range_km,lighting,start_utc,end_utc,start_beijing,end_beijing,duration_seconds,max_elevation_deg,window_min_range_km,window_max_range_km,reference_frame,ut1_source\n",
     );
     let ut1_source = report
         .time_context
         .as_ref()
         .map(|context| context.ut1_source.as_str())
         .unwrap_or("");
+    let optional = |value: Option<f64>| {
+        value
+            .map(|item| format!("{item:.3}"))
+            .unwrap_or_else(String::new)
+    };
     for window in &report.windows {
         output.push_str(&format!(
-            "{},{},{},{},{},{:.2},{},{},{:.1},{:.3},{},{}\n",
+            "{},{},{},{},{},{},{},{:.2},{},{},{},{},{},{},{},{:.1},{:.3},{:.3},{:.3},{},{}\n",
             window.index,
-            csv_field(&report.satellite_name),
-            csv_field(&report.ground_station_name),
+            csv_field(&report.from_name),
+            csv_field(&report.from_type),
+            csv_field(&report.to_name),
+            csv_field(&report.to_type),
             csv_field(&window.constraints.join("|")),
             csv_field(report.sensor_name.as_deref().unwrap_or("")),
             report.min_elevation_deg,
+            optional(report.min_range_km),
+            optional(report.max_range_km),
+            csv_field(&report.lighting),
             window.start_utc,
             window.end_utc,
+            beijing_clock(&window.start_utc),
+            beijing_clock(&window.end_utc),
             window.duration_seconds,
             window.max_elevation_deg,
+            window.min_range_km,
+            window.max_range_km,
             csv_field(&report.reference_frame),
             csv_field(ut1_source)
         ));
@@ -839,24 +1132,80 @@ fn access_csv(report: &AccessReport) -> String {
     output
 }
 
+/// 将 RFC3339 UTC 时间转成界面对齐的北京时间字符串 `YYYY-MM-DD HH:mm:ss`。
+fn beijing_clock(value: &str) -> String {
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("北京时间偏移固定有效");
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| {
+            time.with_timezone(&offset)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn coverage_csv(report: &CoverageReport) -> String {
-    let mut output = String::from(
-        "\u{feff}latitude_deg,longitude_deg,visible_seconds,access_count,max_elevation_deg,covered,reference_frame,ut1_source\n",
-    );
     let ut1_source = report
         .time_context
         .as_ref()
         .map(|context| context.ut1_source.as_str())
         .unwrap_or("");
+    let mut output = String::from("\u{feff}");
+    output.push_str(&format!(
+        "# coverage_definition_id,{}\n",
+        report.definition_id.as_deref().unwrap_or("")
+    ));
+    output.push_str(&format!("# n_fold,{}\n", report.n_fold));
+    output.push_str(&format!("# coverage_ratio,{:.6}\n", report.coverage_ratio));
+    output.push_str(&format!(
+        "# mean_revisit_seconds,{:.1}\n",
+        report.mean_revisit_seconds
+    ));
+    output.push_str(&format!(
+        "# max_revisit_seconds,{:.1}\n",
+        report.max_revisit_seconds
+    ));
+    output.push_str(&format!(
+        "# n_fold_coverage_ratio,{:.6}\n",
+        report.n_fold_coverage_ratio
+    ));
+    output.push_str(&format!(
+        "# n_fold_time_ratio,{:.6}\n",
+        report.n_fold_time_ratio
+    ));
+    output.push_str(&format!(
+        "# start_utc,{},start_beijing,{}\n",
+        report.start,
+        beijing_clock(&report.start)
+    ));
+    output.push_str(&format!(
+        "# end_utc,{},end_beijing,{}\n",
+        report.end,
+        beijing_clock(&report.end)
+    ));
+    output.push_str(
+        "latitude_deg,longitude_deg,covered,visible_seconds,access_count,mean_revisit_seconds,max_revisit_seconds,max_fold,n_fold_seconds,n_fold_covered,max_elevation_deg,start_utc,start_beijing,end_utc,end_beijing,reference_frame,ut1_source\n",
+    );
+    let start_beijing = beijing_clock(&report.start);
+    let end_beijing = beijing_clock(&report.end);
     for point in &report.points {
         output.push_str(&format!(
-            "{:.4},{:.4},{:.1},{},{:.3},{},{},{}\n",
+            "{:.4},{:.4},{},{:.1},{},{:.1},{:.1},{},{:.1},{},{:.3},{},{},{},{},{},{}\n",
             point.latitude_deg,
             point.longitude_deg,
+            if point.covered { 1 } else { 0 },
             point.visible_seconds,
             point.access_count,
+            point.mean_revisit_seconds,
+            point.max_revisit_seconds,
+            point.max_fold,
+            point.n_fold_seconds,
+            if point.n_fold_covered { 1 } else { 0 },
             point.max_elevation_deg,
-            if point.covered { 1 } else { 0 },
+            csv_field(&report.start),
+            csv_field(&start_beijing),
+            csv_field(&report.end),
+            csv_field(&end_beijing),
             csv_field(&report.reference_frame),
             csv_field(ut1_source)
         ));
@@ -1071,34 +1420,23 @@ fn compute_job_result(kind: &str, params: &Value, scenario: &ScenarioData) -> Re
         "access" => {
             let params: AccessParams = serde_json::from_value(params.clone())
                 .map_err(|err| format!("Access 参数无效：{err}"))?;
-            let start = parse_time(&params.start, "start").map_err(|err| err.to_string())?;
-            let end = parse_time(&params.end, "end").map_err(|err| err.to_string())?;
-            let report = orbit::compute_access(
+            let (from, to, start, end, step_seconds, options) = params.resolve(scenario)?;
+            let report = orbit::compute_access_general(
                 scenario,
-                &params.satellite_id,
-                &params.ground_station_id,
+                &from,
+                &to,
                 start,
                 end,
-                params.step_seconds,
-                &params.options(),
+                step_seconds,
+                &options,
             )?;
             serde_json::to_value(report).map_err(|err| err.to_string())
         }
         "coverage" => {
             let params: CoverageParams = serde_json::from_value(params.clone())
                 .map_err(|err| format!("覆盖参数无效：{err}"))?;
-            let start = parse_time(&params.start, "start").map_err(|err| err.to_string())?;
-            let end = parse_time(&params.end, "end").map_err(|err| err.to_string())?;
-            let report = orbit::compute_coverage(
-                scenario,
-                params.satellite_ids.as_deref(),
-                start,
-                end,
-                params.step_seconds,
-                params.region,
-                params.grid_step_deg,
-                params.min_elevation_deg,
-            )?;
+            let (start, end, request) = params.resolve(scenario)?;
+            let report = orbit::compute_coverage_general(scenario, start, end, &request)?;
             serde_json::to_value(report).map_err(|err| err.to_string())
         }
         "environment" => {
