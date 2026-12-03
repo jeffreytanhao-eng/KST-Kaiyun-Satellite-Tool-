@@ -253,14 +253,16 @@ export const useScenarioStore = defineStore('scenario', () => {
           color: '#ffb74d',
           satellite_id: meoId,
           shape: 'rectangular',
-          half_angle_deg: 20,
-          horizontal_fov_deg: 24,
-          vertical_fov_deg: 12,
+          half_angle_deg: 8,
+          horizontal_fov_deg: 8,
+          vertical_fov_deg: 4,
           pointing_mode: 'fixed',
           fixed_azimuth_deg: 25,
-          fixed_off_nadir_deg: 20,
+          // MEO 高度约 2 万 km，可见地面的最大离轴角约 13.9°；
+          // 离轴角需小于该值才能对地，否则波束只会射向太空。
+          fixed_off_nadir_deg: 8,
           target_station_id: null,
-          max_range_km: 6000
+          max_range_km: 24000
         }
       ],
       access_definitions: [],

@@ -4933,7 +4933,8 @@ function formatDuration(seconds: number) {
 .kst-map-label__body {
   flex: none;
   padding: 2px 7px;
-  border: 1px solid var(--kst-label-accent, #7fd8ff);
+  /* 外框统一深蓝色，左侧圆点/引线仍沿用对象自身颜色。 */
+  border: 1px solid #1e4f9c;
   border-radius: 3px;
   background: transparent;
   color: #ffffff;

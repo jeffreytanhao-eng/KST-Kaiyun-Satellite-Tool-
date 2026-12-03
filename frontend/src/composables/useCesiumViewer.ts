@@ -45,8 +45,12 @@ interface SensorBeamState {
   length: number
   /** 矩形视场的 4 条棱边。 */
   edges: Cesium.Cartesian3[][]
-  /** 矩形视场的远场四边形。 */
-  face: Cesium.Cartesian3[] | null
+  /** 矩形视场的 4 个侧面三角形，构成半透明光束体。 */
+  sides: Cesium.Cartesian3[][]
+  /** 波束无法落地时的 4 条渐隐棱边射线。 */
+  fadeEdges: Cesium.Cartesian3[][]
+  /** 波束无法落地时的渐隐中轴射线。 */
+  fadeAxis: Cesium.Cartesian3[]
   /** 圆锥底面轮廓。 */
   rim: Cesium.Cartesian3[]
   /** 圆锥中轴虚线。 */
@@ -449,7 +453,9 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       const beam: SensorBeamState = {
         length: track.max_range_km * 1000,
         edges: [[], [], [], []],
-        face: null,
+        sides: [[], [], [], []],
+        fadeEdges: [[], [], [], []],
+        fadeAxis: [],
         rim: [],
         axis: [],
         footprint: null,
@@ -457,6 +463,18 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       }
 
       if (track.shape === 'rectangular') {
+        // 与圆锥波束保持一致的“光束”观感：半透明体 + 亮边 + 清晰的远端边界，而不是几条细线。
+        const beamColor = color
+        const rimColor = Cesium.Color.lerp(
+          beamColor,
+          Cesium.Color.WHITE,
+          0.45,
+          new Cesium.Color()
+        )
+        const fadeImage = createFadeImage(beamColor)
+        const fadeMaterial = () =>
+          new Cesium.ImageMaterialProperty({ image: fadeImage, transparent: true })
+
         for (let index = 0; index < 4; index += 1) {
           entities.push(
             instance.entities.add({
@@ -464,23 +482,98 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
               show: false,
               polyline: {
                 positions: new Cesium.CallbackProperty(() => beam.edges[index], false),
-                width: 1.4,
+                width: 1,
                 arcType: Cesium.ArcType.NONE,
-                material: color.withAlpha(0.8)
+                material: rimColor.withAlpha(0.95)
+              }
+            })
+          )
+        }
+        for (let index = 0; index < 4; index += 1) {
+          entities.push(
+            instance.entities.add({
+              id: `sensor-side-${track.sensor_id}-${index}`,
+              show: false,
+              polygon: {
+                hierarchy: new Cesium.CallbackProperty(
+                  () => new Cesium.PolygonHierarchy(beam.sides[index]),
+                  false
+                ),
+                perPositionHeight: true,
+                arcType: Cesium.ArcType.NONE,
+                material: beamColor.withAlpha(0.14)
               }
             })
           )
         }
         entities.push(
           instance.entities.add({
-            id: `sensor-face-${track.sensor_id}`,
+            id: `sensor-axis-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: new Cesium.CallbackProperty(() => beam.axis, false),
+              width: 1.2,
+              arcType: Cesium.ArcType.NONE,
+              material: new Cesium.PolylineDashMaterialProperty({
+                color: rimColor.withAlpha(0.9),
+                dashLength: 10
+              })
+            }
+          })
+        )
+        entities.push(
+          instance.entities.add({
+            id: `sensor-footprint-${track.sensor_id}`,
             show: false,
             polygon: {
               hierarchy: new Cesium.CallbackProperty(
-                () => new Cesium.PolygonHierarchy(beam.face ?? []),
+                () => new Cesium.PolygonHierarchy(beam.footprint ?? []),
                 false
               ),
-              material: color.withAlpha(0.16)
+              material: beamColor.withAlpha(0.32),
+              arcType: Cesium.ArcType.GEODESIC
+            }
+          })
+        )
+        entities.push(
+          instance.entities.add({
+            id: `sensor-footprint-edge-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: new Cesium.CallbackProperty(() => beam.footprintEdge, false),
+              width: 1.5,
+              arcType: Cesium.ArcType.NONE,
+              material: rimColor.withAlpha(0.98)
+            }
+          })
+        )
+        // 无法落地时：沿真实指向发射渐隐射线，逐步衰减至消失。
+        for (let index = 0; index < 4; index += 1) {
+          entities.push(
+            instance.entities.add({
+              id: `sensor-fade-edge-${track.sensor_id}-${index}`,
+              show: false,
+              polyline: {
+                positions: new Cesium.CallbackProperty(
+                  () => beam.fadeEdges[index],
+                  false
+                ),
+                width: 1.5,
+                arcType: Cesium.ArcType.NONE,
+                material: fadeMaterial()
+              }
+            })
+          )
+        }
+        entities.push(
+          instance.entities.add({
+            id: `sensor-fade-axis-${track.sensor_id}`,
+            show: false,
+            polyline: {
+              positions: new Cesium.CallbackProperty(() => beam.fadeAxis, false),
+              width: 1.2,
+              arcType: Cesium.ArcType.NONE,
+              material: fadeMaterial()
             }
           })
         )
@@ -510,7 +603,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             show: false,
             polyline: {
               positions: new Cesium.CallbackProperty(() => beam.rim, false),
-              width: 2.5,
+              width: 1.2,
               arcType: Cesium.ArcType.NONE,
               material: beamColor.withAlpha(0.95)
             }
@@ -541,7 +634,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
                 () => new Cesium.PolygonHierarchy(beam.footprint ?? []),
                 false
               ),
-              material: beamColor.withAlpha(0.24),
+              material: beamColor.withAlpha(0.32),
               arcType: Cesium.ArcType.GEODESIC
             }
           })
@@ -552,9 +645,9 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
             show: false,
             polyline: {
               positions: new Cesium.CallbackProperty(() => beam.footprintEdge, false),
-              width: 2,
+              width: 1.5,
               arcType: Cesium.ArcType.NONE,
-              material: Cesium.Color.fromCssColorString('#8ff0ff').withAlpha(0.95)
+              material: Cesium.Color.fromCssColorString('#8ff0ff').withAlpha(0.98)
             }
           })
         )
@@ -661,52 +754,58 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       const length = visual.track.max_range_km * 1000
 
       if (visual.track.shape === 'rectangular') {
-        const halfHorizontal = Math.tan(
+        const tanHorizontal = Math.tan(
           Cesium.Math.toRadians(visual.track.horizontal_fov_deg / 2)
-        ) * length
-        const halfVertical = Math.tan(
-          Cesium.Math.toRadians(visual.track.vertical_fov_deg / 2)
-        ) * length
-        const far = Cesium.Cartesian3.add(
-          apex,
-          Cesium.Cartesian3.multiplyByScalar(boresight, length, new Cesium.Cartesian3()),
-          new Cesium.Cartesian3()
         )
-        const corners = [
+        const tanVertical = Math.tan(
+          Cesium.Math.toRadians(visual.track.vertical_fov_deg / 2)
+        )
+        const cornerSigns = [
           [1, 1],
           [-1, 1],
           [-1, -1],
           [1, -1]
-        ].map(([horizontal, vertical]) => {
-          const offset = Cesium.Cartesian3.add(
-            Cesium.Cartesian3.multiplyByScalar(
-              right,
-              horizontal * halfHorizontal,
-              new Cesium.Cartesian3()
-            ),
-            Cesium.Cartesian3.multiplyByScalar(
-              up,
-              vertical * halfVertical,
+        ]
+        const cornerDirections = cornerSigns.map(([horizontal, vertical]) =>
+          Cesium.Cartesian3.normalize(
+            Cesium.Cartesian3.add(
+              boresight,
+              Cesium.Cartesian3.add(
+                Cesium.Cartesian3.multiplyByScalar(
+                  right,
+                  horizontal * tanHorizontal,
+                  new Cesium.Cartesian3()
+                ),
+                Cesium.Cartesian3.multiplyByScalar(
+                  up,
+                  vertical * tanVertical,
+                  new Cesium.Cartesian3()
+                ),
+                new Cesium.Cartesian3()
+              ),
               new Cesium.Cartesian3()
             ),
             new Cesium.Cartesian3()
           )
-          return Cesium.Cartesian3.add(far, offset, new Cesium.Cartesian3())
-        })
+        )
 
-        for (let index = 0; index < 4; index += 1) {
-          visual.beam.edges[index] = [apex, corners[index]]
-        }
-        visual.beam.face = corners
-        for (let index = 0; index < 4; index += 1) {
-          const edge = visual.entities[index]
-          if (edge.polyline) edge.show = true
-        }
-        const face = visual.entities[4]
-        if (face.polygon) face.show = true
-      } else {
-        const entity = visual.entities[0]
-        // 把锥体截到波束中心线与地面的交点，避免广角波束穿过地球内部。
+        // 贴地覆盖区：矩形视场与 WGS84 的交线，边界用亮色描边保证清晰。
+        const footprintPoints = traceRectGroundFootprint(
+          apex,
+          boresight,
+          right,
+          up,
+          visual.track.horizontal_fov_deg,
+          visual.track.vertical_fov_deg
+        )
+        const groundCorners = cornerDirections.map((direction) =>
+          groundPointOfRay(apex, direction)
+        )
+        // 四个角都落到地面时，波束贴合地面覆盖区收口，不再保留悬空截面。
+        const grounded =
+          footprintPoints !== null && groundCorners.every((point) => point !== null)
+
+        // 视轴与地面的交点，用于落地时的实体光束。
         let beamLength = length
         const boresightHit = Cesium.IntersectionTests.rayEllipsoid(
           new Cesium.Ray(apex, boresight),
@@ -714,7 +813,97 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
         )
         if (boresightHit) {
           const distance = boresightHit.start >= 0 ? boresightHit.start : boresightHit.stop
-          if (distance > 0) beamLength = Math.min(beamLength, distance)
+          if (distance > 0) beamLength = distance
+        }
+        const far = Cesium.Cartesian3.add(
+          apex,
+          Cesium.Cartesian3.multiplyByScalar(
+            boresight,
+            beamLength,
+            new Cesium.Cartesian3()
+          ),
+          new Cesium.Cartesian3()
+        )
+        if (grounded) {
+          const corners = groundCorners as Cesium.Cartesian3[]
+          for (let index = 0; index < 4; index += 1) {
+            visual.beam.edges[index] = [apex, corners[index]]
+            // 相邻两角与卫星顶点组成侧面三角形，让矩形视场呈现为实心光束。
+            visual.beam.sides[index] = [apex, corners[index], corners[(index + 1) % 4]]
+          }
+          visual.beam.axis = [apex, far]
+        }
+
+        // 无法落地时沿真实指向发射渐隐射线，逐步衰减至消失。
+        const fadeLength =
+          Cesium.Cartesian3.dot(apex, boresight) < 0
+            ? -Cesium.Cartesian3.dot(apex, boresight)
+            : length
+        for (let index = 0; index < 4; index += 1) {
+          visual.beam.fadeEdges[index] = [
+            apex,
+            Cesium.Cartesian3.add(
+              apex,
+              Cesium.Cartesian3.multiplyByScalar(
+                cornerDirections[index],
+                fadeLength,
+                new Cesium.Cartesian3()
+              ),
+              new Cesium.Cartesian3()
+            )
+          ]
+        }
+        visual.beam.fadeAxis = [
+          apex,
+          Cesium.Cartesian3.add(
+            apex,
+            Cesium.Cartesian3.multiplyByScalar(
+              boresight,
+              fadeLength,
+              new Cesium.Cartesian3()
+            ),
+            new Cesium.Cartesian3()
+          )
+        ]
+
+        // 落地时显示实体光束与覆盖区，否则只显示渐隐射线。
+        for (let index = 0; index < 4; index += 1) {
+          const edge = visual.entities[index]
+          if (edge.polyline) edge.show = grounded
+        }
+        for (let index = 4; index < 8; index += 1) {
+          const side = visual.entities[index]
+          if (side.polygon) side.show = grounded
+        }
+        const axis = visual.entities[8]
+        if (axis?.polyline) axis.show = grounded
+
+        visual.beam.footprint = footprintPoints
+        visual.beam.footprintEdge = footprintPoints
+          ? [...footprintPoints, footprintPoints[0]]
+          : []
+        const footprint = visual.entities[9]
+        if (footprint) footprint.show = Boolean(footprintPoints)
+        const footprintEdge = visual.entities[10]
+        if (footprintEdge) footprintEdge.show = Boolean(footprintPoints)
+
+        for (let index = 11; index < 15; index += 1) {
+          const ray = visual.entities[index]
+          if (ray?.polyline) ray.show = !grounded
+        }
+        const fadeAxis = visual.entities[15]
+        if (fadeAxis?.polyline) fadeAxis.show = !grounded
+      } else {
+        const entity = visual.entities[0]
+        // 忽略传感器最大作用距离，把锥体延伸到波束中心线与地面的交点。
+        let beamLength = length
+        const boresightHit = Cesium.IntersectionTests.rayEllipsoid(
+          new Cesium.Ray(apex, boresight),
+          Cesium.Ellipsoid.WGS84
+        )
+        if (boresightHit) {
+          const distance = boresightHit.start >= 0 ? boresightHit.start : boresightHit.stop
+          if (distance > 0) beamLength = distance
         }
         const center = Cesium.Cartesian3.add(
           apex,
@@ -780,8 +969,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
           boresight,
           right,
           up,
-          visual.track.half_angle_deg,
-          length
+          visual.track.half_angle_deg
         )
         visual.beam.footprint = footprintPoints
         visual.beam.footprintEdge = footprintPoints
@@ -1425,16 +1613,65 @@ function fallbackColor(index: number) {
 }
 
 /**
+ * 生成沿射线方向由亮到透明的渐变纹理，
+ * 用于波束无法落地时的“发射点→逐步衰减消失”效果。
+ */
+function createFadeImage(color: Cesium.Color): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = 256
+  canvas.height = 1
+  const context = canvas.getContext('2d')
+  if (context) {
+    const gradient = context.createLinearGradient(0, 0, canvas.width, 0)
+    const red = Math.round(color.red * 255)
+    const green = Math.round(color.green * 255)
+    const blue = Math.round(color.blue * 255)
+    gradient.addColorStop(0, `rgba(${red}, ${green}, ${blue}, 0.95)`)
+    gradient.addColorStop(0.55, `rgba(${red}, ${green}, ${blue}, 0.4)`)
+    gradient.addColorStop(1, `rgba(${red}, ${green}, ${blue}, 0)`)
+    context.fillStyle = gradient
+    context.fillRect(0, 0, canvas.width, canvas.height)
+  }
+  return canvas
+}
+
+/** 求射线与 WGS84 椭球的交点并抬离地表；未命中地球时返回 null。 */
+function groundPointOfRay(
+  apex: Cesium.Cartesian3,
+  direction: Cesium.Cartesian3
+): Cesium.Cartesian3 | null {
+  const hit = Cesium.IntersectionTests.rayEllipsoid(
+    new Cesium.Ray(apex, direction),
+    Cesium.Ellipsoid.WGS84
+  )
+  if (!hit) return null
+  const distance = hit.start >= 0 ? hit.start : hit.stop
+  if (!(distance > 0)) return null
+  const point = Cesium.Cartesian3.add(
+    apex,
+    Cesium.Cartesian3.multiplyByScalar(direction, distance, new Cesium.Cartesian3()),
+    new Cesium.Cartesian3()
+  )
+  // 稍微抬离椭球面，避免与地球表面深度冲突。
+  const cartographic = Cesium.Cartographic.fromCartesian(point)
+  cartographic.height += 800
+  return Cesium.Cartesian3.fromRadians(
+    cartographic.longitude,
+    cartographic.latitude,
+    cartographic.height
+  )
+}
+
+/**
  * 计算圆锥波束与 WGS84 椭球的交线，得到贴地覆盖区轮廓。
- * 任一边缘射线未命中地球或超出最大作用距离时返回 null，避免绘制错误的覆盖区。
+ * 不使用传感器最大作用距离限制，波束一直延伸到地面。
  */
 function traceGroundFootprint(
   apex: Cesium.Cartesian3,
   boresight: Cesium.Cartesian3,
   right: Cesium.Cartesian3,
   up: Cesium.Cartesian3,
-  halfAngleDeg: number,
-  maxRange: number
+  halfAngleDeg: number
 ): Cesium.Cartesian3[] | null {
   const halfAngle = Cesium.Math.toRadians(halfAngleDeg)
   const sinHalf = Math.sin(halfAngle)
@@ -1463,28 +1700,55 @@ function traceGroundFootprint(
       ),
       new Cesium.Cartesian3()
     )
-    const hit = Cesium.IntersectionTests.rayEllipsoid(
-      new Cesium.Ray(apex, direction),
-      Cesium.Ellipsoid.WGS84
-    )
-    if (!hit) return null
-    const distance = hit.start >= 0 ? hit.start : hit.stop
-    if (!(distance > 0) || distance > maxRange) return null
-    const point = Cesium.Cartesian3.add(
-      apex,
-      Cesium.Cartesian3.multiplyByScalar(direction, distance, new Cesium.Cartesian3()),
+    const point = groundPointOfRay(apex, direction)
+    if (!point) return null
+    points.push(point)
+  }
+  return points
+}
+
+/**
+ * 计算矩形视场与 WGS84 椭球的交线，得到贴地覆盖区轮廓。
+ * 沿远场矩形边框采样射线，不使用传感器最大作用距离限制。
+ */
+function traceRectGroundFootprint(
+  apex: Cesium.Cartesian3,
+  boresight: Cesium.Cartesian3,
+  right: Cesium.Cartesian3,
+  up: Cesium.Cartesian3,
+  horizontalFovDeg: number,
+  verticalFovDeg: number
+): Cesium.Cartesian3[] | null {
+  const halfHorizontal = Math.tan(Cesium.Math.toRadians(horizontalFovDeg / 2))
+  const halfVertical = Math.tan(Cesium.Math.toRadians(verticalFovDeg / 2))
+  const segmentsPerEdge = 18
+  const offsets: Array<[number, number]> = []
+  for (let index = 0; index < segmentsPerEdge; index += 1) {
+    const t = index / segmentsPerEdge
+    // 上边（左→右）、右边（上→下）、下边（右→左）、左边（下→上）。
+    offsets.push([-halfHorizontal + 2 * halfHorizontal * t, halfVertical])
+    offsets.push([halfHorizontal, halfVertical - 2 * halfVertical * t])
+    offsets.push([halfHorizontal - 2 * halfHorizontal * t, -halfVertical])
+    offsets.push([-halfHorizontal, -halfVertical + 2 * halfVertical * t])
+  }
+
+  const points: Cesium.Cartesian3[] = []
+  for (const [horizontal, vertical] of offsets) {
+    const direction = Cesium.Cartesian3.normalize(
+      Cesium.Cartesian3.add(
+        boresight,
+        Cesium.Cartesian3.add(
+          Cesium.Cartesian3.multiplyByScalar(right, horizontal, new Cesium.Cartesian3()),
+          Cesium.Cartesian3.multiplyByScalar(up, vertical, new Cesium.Cartesian3()),
+          new Cesium.Cartesian3()
+        ),
+        new Cesium.Cartesian3()
+      ),
       new Cesium.Cartesian3()
     )
-    // 稍微抬离椭球面，避免与地球表面深度冲突。
-    const cartographic = Cesium.Cartographic.fromCartesian(point)
-    cartographic.height += 800
-    points.push(
-      Cesium.Cartesian3.fromRadians(
-        cartographic.longitude,
-        cartographic.latitude,
-        cartographic.height
-      )
-    )
+    const point = groundPointOfRay(apex, direction)
+    if (!point) return null
+    points.push(point)
   }
   return points
 }
