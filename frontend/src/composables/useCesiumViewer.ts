@@ -203,7 +203,10 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     }
   }
 
-  /** 创建单个 HTML 标签：左侧短引线 + 深色胶囊文字，避免标签边缘盖住站点圆球。 */
+  /**
+   * 创建单个 HTML 标签：圆点 + 短引线 + 透明底描边文字。
+   * 圆点也放在叠加层中，避免 Cesium 点图元贴地时被地球表面裁掉一半。
+   */
   function createOverlayLabel(
     id: string,
     name: string,
@@ -216,12 +219,14 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     const element = document.createElement('div')
     element.className = `kst-map-label kst-map-label--${kind}`
     element.style.setProperty('--kst-label-accent', colorCss)
+    const dot = document.createElement('span')
+    dot.className = 'kst-map-label__dot'
     const leader = document.createElement('span')
     leader.className = 'kst-map-label__leader'
     const body = document.createElement('span')
     body.className = 'kst-map-label__body'
     body.textContent = name
-    element.append(leader, body)
+    element.append(dot, leader, body)
     overlayRoot.appendChild(element)
     overlayLabels.set(id, { element, anchor, enabled })
   }
@@ -322,7 +327,6 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
     clearScene()
 
     for (const station of data.ground_stations) {
-      const color = Cesium.Color.fromCssColorString(station.color || '#ffd54f')
       const position = Cesium.Cartesian3.fromDegrees(
         station.longitude_deg,
         station.latitude_deg,
@@ -331,13 +335,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       const entity = instance.entities.add({
         id: `gs-${station.id}`,
         position,
-        show: station.enabled,
-        point: {
-          pixelSize: 9,
-          color: color.withAlpha(0.95),
-          outlineColor: Cesium.Color.fromCssColorString('#04060b'),
-          outlineWidth: 2
-        }
+        show: station.enabled
       })
       stationEntities.set(station.id, entity)
       createOverlayLabel(
@@ -399,13 +397,7 @@ export function useCesiumViewer(host: Ref<HTMLDivElement | null>) {
       const entity = instance.entities.add({
         id: `sat-${satellite.id}`,
         position,
-        show: satellite.enabled && Boolean(track),
-        point: {
-          pixelSize: 9,
-          color,
-          outlineColor: Cesium.Color.WHITE.withAlpha(0.9),
-          outlineWidth: 1.5
-        }
+        show: satellite.enabled && Boolean(track)
       })
 
       satellites.set(satellite.id, { data: satellite, track, entity })

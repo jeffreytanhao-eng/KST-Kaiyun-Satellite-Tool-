@@ -4903,26 +4903,49 @@ function formatDuration(seconds: number) {
   }
 }
 
+.kst-map-label__dot {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--kst-label-accent, #7fd8ff);
+  border: 2px solid rgba(4, 6, 11, 0.92);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4);
+}
+
+.kst-map-label--satellite .kst-map-label__dot {
+  border-color: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1px rgba(4, 6, 11, 0.65);
+}
+
 .kst-map-label__leader {
   flex: none;
   width: 14px;
   height: 1px;
-  margin-left: 6px;
+  margin-left: 8px;
   background: var(--kst-label-accent, #7fd8ff);
-  opacity: 0.65;
+  opacity: 0.7;
 }
 
 .kst-map-label__body {
   flex: none;
-  padding: 3px 8px 3px 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-left: 2px solid var(--kst-label-accent, #7fd8ff);
-  border-radius: 4px;
-  background: rgba(7, 13, 22, 0.86);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
-  color: #f2f7ff;
-  font: 12px/1.35 "Microsoft YaHei", "Segoe UI", sans-serif;
+  padding: 2px 7px;
+  border: 1px solid var(--kst-label-accent, #7fd8ff);
+  border-radius: 3px;
+  background: transparent;
+  color: #ffffff;
+  font: 12px/1.4 "Microsoft YaHei", "Segoe UI", sans-serif;
   white-space: nowrap;
+  /* 透明底时用深色描边保证亮色地表上的可读性 */
+  text-shadow:
+    -1px -1px 0 rgba(0, 0, 0, 0.95),
+    1px -1px 0 rgba(0, 0, 0, 0.95),
+    -1px 1px 0 rgba(0, 0, 0, 0.95),
+    1px 1px 0 rgba(0, 0, 0, 0.95),
+    0 0 4px rgba(0, 0, 0, 0.8);
 }
 
 .kst-map-label--satellite .kst-map-label__body {
